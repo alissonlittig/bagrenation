@@ -8,4 +8,4 @@ export CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl
 export CFLAGS="--target=x86_64-pc-windows-msvc" CXXFLAGS="--target=x86_64-pc-windows-msvc"
 export TAURI_SIGNING_PRIVATE_KEY="$(cat C:/SISTEMA/chaves/bagrenation-updater.key)" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=''
 cd /c/gerente/02_PROJETOS_PESSOAIS/compartilhar-tela/desktop && npx tauri build
-echo "BUILD_RC=$?"
+rc=$?; echo "BUILD_RC=$rc"; exit $rc

@@ -221,29 +221,25 @@ def run(base):
         playing(b)
         step("qualidade/prioridade trocadas ao vivo")
 
-        # 7b. Sem Discord: seletor sem tela inteira; tela inteira escolhida mesmo assim = áudio cortado; janela mantém áudio
+        # 7b. S-0186: o "Sem Discord" saiu. Sem botão e sem texto de Discord; o seletor sempre oferece tela inteira e som do sistema;
+        # a tela inteira mantém o áudio; trocar para janela também
         local_audio = "document.querySelector('.tile video').srcObject.getAudioTracks().length"
+        expect(a.locator("#discordBtn")).to_have_count(0)
+        assert "discord" not in a.evaluate("document.body.innerText").lower(), "ainda aparece texto de Discord na tela"
         a.evaluate("window.__surface = 'monitor'")
-        a.click("#discordBtn")  # transmitindo: reabre o seletor na hora
-        expect(a.locator("#discordBtn")).to_have_attribute("aria-pressed", "true")
-        a.wait_for_function("window.__gdm && window.__gdm.monitorTypeSurfaces === 'exclude'")
-        assert a.evaluate("[window.__gdm.systemAudio, window.__gdm.windowAudio]") == ["exclude", "window"]
-        a.wait_for_function(f"{local_audio} === 0")
-        expect(a.locator("#toasts")).to_contain_text("áudio foi cortado")
-        expect(a.locator("#audioBtn")).to_be_disabled()
+        a.click("#swapBtn")
+        a.wait_for_function("window.__gdm && window.__gdm.monitorTypeSurfaces === 'include'")
+        assert a.evaluate("[window.__gdm.systemAudio, window.__gdm.windowAudio]") == ["include", "window"]
+        a.wait_for_function(f"{local_audio} === 1")
         a.evaluate("window.__surface = 'window'")
         a.click("#swapBtn")
         a.wait_for_function(f"{local_audio} === 1")
-        expect(a.locator("#toasts")).to_contain_text("só o som desta janela")
-        a.click("#discordBtn")
-        expect(a.locator("#discordBtn")).to_have_attribute("aria-pressed", "false")
         a.evaluate("window.__surface = undefined")
         a.click("#swapBtn")
-        a.wait_for_function("window.__gdm.monitorTypeSurfaces === 'include'")
         playing(b)
-        assert b.evaluate(AUDIO_PEAK) > 0.1, "áudio não voltou depois de desligar Sem Discord"
-        expect(a.locator("#guideBtn")).to_have_count(0)  # S-1378: sem o "?" do Sem Discord
-        step("Sem Discord: opções do seletor, corte na tela inteira, janela com áudio, sem o ? ao lado")
+        assert b.evaluate(AUDIO_PEAK) > 0.1, "áudio não chega depois de trocar a tela"
+        expect(a.locator("#guideBtn")).to_have_count(0)
+        step("sem Discord na tela: seletor com tela inteira e som, tela inteira e janela com áudio")
 
         # 8. chat: entrega e não interpreta HTML (no canal de voz o chat fica ao lado, em 1366)
         a.fill("#chatInput", '<img src=x onerror="document.title=1">oi')

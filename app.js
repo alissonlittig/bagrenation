@@ -565,22 +565,17 @@
     toast(msg, 9000);
   }
 
-  // "Sem Discord": nenhum navegador separa um app de dentro do som do sistema. O que dá certo é
-  // não oferecer a tela inteira (som do sistema = Discord junto) e pedir só janela ou guia, cujo
-  // áudio é só delas (windowAudio 'window' no Chrome/Edge recentes; guia em qualquer Chromium).
-  const noDiscord = () => store('nodiscord') === '1';
-
+  // S-0186: saiu o "Sem Discord" (o grupo não usa mais o Discord): o seletor sempre oferece tela inteira, janela e guia.
   async function capture() {
-    const nd = noDiscord();
     try {
       return await navigator.mediaDevices.getDisplayMedia({
         video: videoWant(),
         // áudio de jogo/vídeo: sem os filtros de voz, que abafam música e efeitos
         // restrictOwnAudio: ao capturar o som do sistema, deixa de fora o que o próprio BAGRENATION está tocando (evita eco entre duas transmissões)
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2, restrictOwnAudio: true },
-        systemAudio: nd ? 'exclude' : 'include',
+        systemAudio: 'include',
         windowAudio: 'window',
-        monitorTypeSurfaces: nd ? 'exclude' : 'include',
+        monitorTypeSurfaces: 'include',
         selfBrowserSurface: 'exclude', // não oferecer a própria guia do BAGRENATION (efeito espelho infinito)
         surfaceSwitching: 'include',
       });
@@ -635,11 +630,6 @@
     let audio = stream.getAudioTracks()[0];
     if (!video) { stream.getTracks().forEach((t) => t.stop()); return; }
     const surface = video.getSettings().displaySurface;
-    let cut = false;
-    if (audio && noDiscord() && surface === 'monitor') {
-      // navegador sem monitorTypeSurfaces deixou escolher a tela inteira: o som dela leva o Discord
-      stream.removeTrack(audio); audio.stop(); audio = null; cut = true;
-    }
     let leak = false; // som do sistema com risco de levar a voz do BAGRENATION junto
     if (audio && surface === 'monitor') {
       if (DESK) {
@@ -670,15 +660,12 @@
     renderQuality();
     if (leak) toast(DESK ? 'Este Windows não separa o som do BAGRENATION: quem assiste pode ouvir a própria voz. Atualize o Windows ou compartilhe a janela do jogo/vídeo.'
       : 'Para não vazar a voz do BAGRENATION na tela inteira, compartilhe pelo app para PC (ou escolha a janela/guia do vídeo).', 9000);
-    else if (cut) toast('Tela inteira com "Sem Discord" ligado: o áudio foi cortado, porque o som do sistema leva o Discord junto. Para ter som, troque para a janela do jogo ou uma guia.', 9000);
     else if (!audio) {
       toast(surface === 'window'
-        ? 'Sem áudio: este navegador não envia o som de janelas. Para ter som, use "Trocar tela" e escolha uma guia' + (noDiscord() ? '.' : ' ou a tela inteira.')
+        ? 'Sem áudio: este navegador não envia o som de janelas. Para ter som, use "Trocar tela" e escolha uma guia ou a tela inteira.'
         : 'Sem áudio nesta transmissão. Para enviar som, use "Trocar tela" e marque "Compartilhar áudio" no seletor.', 8000);
-    } else if (noDiscord()) {
-      toast(surface === 'browser' ? 'Enviando só o som desta guia. O Discord fica de fora.' : 'Enviando só o som desta janela. O Discord fica de fora.', 5000);
     } else if (surface === 'monitor') {
-      toast('Enviando o som do computador todo (sem a voz do BAGRENATION), Discord incluído. Para tirar o Discord, ligue "Sem Discord".', 6000);
+      toast('Enviando o som do computador todo (sem a voz do BAGRENATION).', 6000);
     }
   }
 
@@ -3373,7 +3360,7 @@
         dj.vol = Math.round(v); store('djvol', String(dj.vol));
         if (dj.vol > 0 && dj.mute) { dj.mute = false; store('djmute', '0'); }
         djVolume(); renderDj();
-        djEphemeral(`Seu volume do Bagre DJ: ${dj.vol}% (só para você: cada um tem o seu, como no Discord).`);
+        djEphemeral(`Seu volume do Bagre DJ: ${dj.vol}% (só para você: cada um tem o seu).`);
         break;
       }
       case 'join': musSend('join', { tc }); break;
@@ -3712,20 +3699,6 @@
   for (const b of document.querySelectorAll('.dlg .js-close')) b.addEventListener('click', () => b.closest('dialog').close());
   for (const d of document.querySelectorAll('.dlg')) d.addEventListener('click', (ev) => { if (ev.target === d) d.close(); }); // clique fora fecha
 
-  // Sem Discord: vale para a próxima escolha de tela; durante a transmissão, reabre o seletor na hora
-  function renderDiscord() {
-    const on = noDiscord();
-    $('discordBtn').setAttribute('aria-pressed', String(on));
-    setIcon($('discordIcon'), on ? 'chat-off' : 'chat');
-    $('discordBtn').title = on ? 'Sem Discord ligado: o seletor só oferece janela e guia' : 'Ligar para o som do Discord não ir junto';
-  }
-  $('discordBtn').addEventListener('click', () => {
-    store('nodiscord', noDiscord() ? '0' : '1');
-    renderDiscord();
-    if (!noDiscord()) { toast('Sem Discord desligado. A tela inteira volta a aparecer no seletor.'); return; }
-    if (local) { toast('Escolha a janela do jogo ou uma guia para tirar o Discord.', 5000); share(); }
-    else toast('Ao compartilhar, escolha a janela do jogo ou uma guia: o som do Discord não vai junto.', 6000);
-  });
   const POPS = { settings: 'settingsBtn', voicePop: 'voiceBtn', statusPop: 'statusBtn' }; // painel -> botão que abre
   $('channels').addEventListener('click', (ev) => {
     const add = ev.target.closest('.chan-add');
@@ -4228,7 +4201,6 @@
   renderQuality();
   if (store('hint') === 'detail') $('hint').value = 'detail';
   if (location.hash) history.replaceState(null, '', location.pathname + location.search); // links antigos de sala (#ID) caem aqui
-  renderDiscord();
   renderStatus();
   enterServer();
   renderVoice();

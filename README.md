@@ -4,7 +4,7 @@
 
 Um servidor fixo, como um servidor do Discord: abriu o BAGRENATION (site ou app), já está lá, vendo quem está online, o **#chat** (com imagem, GIF e vídeo, e o histórico fica) e o **Canal de voz**. Entra no canal com um clique e qualquer um no canal pode mostrar a tela (ou a janela, a guia, o jogo) com o áudio junto. Sem conta.
 
-**Para quem:** o grupo de amigos do Alisson (servidor fechado: só entra quem tem convite; sem conta). **Versão atual:** 1.9.2 (23/11/2026), site, app de PC (Windows) e app Android na mesma versão.
+**Para quem:** o grupo de amigos do Alisson (servidor fechado: só entra quem tem convite; sem conta). **Versão atual:** 1.9.3 (28/11/2026), site, app de PC (Windows) e app Android na mesma versão.
 
 **Documentação técnica:** [Arquitetura](docs/ARQUITETURA.md) · [Como rodar, publicar e atualizar](docs/COMO_RODAR.md) · [Histórico de versões](docs/HISTORICO.md) · índice geral dos projetos: `C:\SISTEMA\DOCS\INDICE.md`.
 
@@ -51,7 +51,6 @@ Código: `desktop/` (o `copy-site.mjs` copia os arquivos do site para dentro do 
 - **Avatares**: 4 bagres em pixel art (clássico, DJ, rei e tóxico) para escolher na entrada e trocar depois; sem escolha, fica a inicial do nome. Ou **Enviar imagem** do computador (PNG, JPG, WEBP ou GIF animado, até 5 MB; recorte em círculo com zoom e prévia): todos veem na hora e ela não expira. A escolha fica salva no navegador.
 - Tela inteira, janela, guia ou jogo, com áudio estéreo.
 - **A voz não vaza na tela inteira**: o som do PC que vai junto com a tela leva anime, jogo e vídeo, mas não a voz de quem está no canal (senão quem assiste se escuta de volta). No app para PC o Windows (10 versão 2004 ou mais novo) captura o som de tudo menos o próprio BAGRENATION. No site, o Chrome/Edge recente faz o mesmo (`restrictOwnAudio`); se o navegador não garantir, aparece o aviso para compartilhar pelo app ou escolher a janela/guia do vídeo.
-- **Sem Discord**: com a opção ligada, o seletor só oferece janela e guia, que levam só o próprio som (o som da tela inteira inclui o Discord). Se o navegador não deixar esconder a tela inteira e ela for escolhida, o BAGRENATION corta o áudio e avisa.
 - Medidor do áudio que está saindo e destaque verde na tela que está com som tocando. O som da tela e a voz vão em conexões separadas: dá para baixar um sem mexer no outro.
 - Qualidade de 720p/30 até 1440p/60 e prioridade entre fluidez (jogos) e nitidez (texto), trocáveis durante a transmissão.
 - Trocar a tela transmitida sem encerrar.
@@ -124,7 +123,6 @@ O site é estático: `index.html`, `style.css`, `app.js`, `signal.js` (sinaliza�
 - **Celular** não transmite tela (os navegadores móveis não oferecem essa função); fala, ouve e assiste.
 - **Quem tem o link entra.** Não há senha nem conta: qualquer um que abrir o site entra no servidor, lê o #chat e aparece online. Nome é só um apelido (dá para usar o de outra pessoa). Para algo sigiloso, não use o BAGRENATION.
 - **Apagar.** Cada um apaga e edita só as próprias mensagens (as anteriores à versão 1.2.0 não têm autor guardado e ficam como estão). Apagar a de outra pessoa só pela chave de moderação (`POST /s/bagrenation/del?id=N` com `Authorization: Bearer <ADMIN_KEY>`). GIF é arquivo `.gif` (não há busca de GIFs, que exigiria chave de um serviço de terceiros).
-- **Sem Discord** não separa aplicativos dentro do som do sistema (nenhum navegador permite isso). Ele funciona escolhendo uma fonte sem o Discord: guia (Chrome/Edge) ou janela (Chrome/Edge recentes, que oferecem o áudio só da janela).
 - **Bagre DJ.** No site só toca o que o YouTube deixa tocar embutido (o resto é pulado com aviso) e o player pode passar anúncio e atrasar uns segundos (o acerto de tempo corrige depois). No app, se o yt-dlp não conseguir a música (o YouTube mudou), ele baixa a versão nova uma vez e, se ainda assim não der, aquela música toca pelo player do YouTube (de `player.html` do site, por causa do erro 153 sem Referer). No celular o navegador pode pedir um toque para começar com som (botão "Tocar a música aqui"). Do Spotify só são lidos nome e artista da página pública do embed (sem login e sem a API do Spotify): até 100 músicas por álbum ou playlist, porque o embed não mostra mais que isso. O Worker grátis faz até 50 pedidos por vez, então o resto da playlist é buscado em levas de 20 pelo alarme do Durable Object; a busca do YouTube que o YouTube recusar (403) tenta de novo uma vez, e a música que nem assim aparece fica de fora (o Bagre DJ diz quantas).
 - **Sinalização no Worker.** Se o Worker da Cloudflare cair, ninguém novo entra na voz; as transmissões abertas continuam. Sem TURN, redes com NAT simétrico dos dois lados (CGNAT, rede corporativa) podem não conectar.
 
@@ -134,7 +132,7 @@ O site é estático: `index.html`, `style.css`, `app.js`, `signal.js` (sinaliza�
 python -m http.server 8000        # abra http://localhost:8000
 ```
 
-Os testes abrem navegadores reais com tela e microfone simulados, sempre num servidor de teste próprio (`?servidor=teste-...`). `tests/test_servidor.py`: dois navegadores ao mesmo tempo entram direto, se veem online, entram e saem do canal de voz, e trocam texto, imagem, GIF e vídeo que continuam lá depois de recarregar. `tests/test_e2e.py`: **Tela** (nome na primeira vez, recarregar, vídeo e áudio chegando, volume, Sem Discord, chat sem HTML, duas transmissões, queda de rede, celular, sair do canal, menos movimento), **Voz** (3 abas falando, 1 sem microfone e 1 celular: avatares, codec e pacotes por segundo, anel de quem fala, mudo, ensurdecer, push-to-talk, sensibilidade, filtros, teste de microfone, volume por pessoa, tela junto com voz, sair e voltar ao canal) e **Navegadores** (Chromium com Edge e Firefox), com o ping e o atraso medidos impressos:
+Os testes abrem navegadores reais com tela e microfone simulados, sempre num servidor de teste próprio (`?servidor=teste-...`). `tests/test_servidor.py`: dois navegadores ao mesmo tempo entram direto, se veem online, entram e saem do canal de voz, e trocam texto, imagem, GIF e vídeo que continuam lá depois de recarregar. `tests/test_e2e.py`: **Tela** (nome na primeira vez, recarregar, vídeo e áudio chegando, volume, sem botão nem texto de Discord, chat sem HTML, duas transmissões, queda de rede, celular, sair do canal, menos movimento), **Voz** (3 abas falando, 1 sem microfone e 1 celular: avatares, codec e pacotes por segundo, anel de quem fala, mudo, ensurdecer, push-to-talk, sensibilidade, filtros, teste de microfone, volume por pessoa, tela junto com voz, sair e voltar ao canal) e **Navegadores** (Chromium com Edge e Firefox), com o ping e o atraso medidos impressos:
 
 ```bash
 pip install playwright && playwright install chromium

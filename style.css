@@ -533,7 +533,7 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 18px; border: 0; bo
   .people { max-height: 28vh; }
 }
 @media (max-width: 1500px) {
-  #swapBtn .lbl, #discordBtn .lbl, #audioBtn .lbl { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  #swapBtn .lbl, #audioBtn .lbl { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 @media (max-width: 720px) {
   .steps { grid-template-columns: 1fr; }
