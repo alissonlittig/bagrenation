@@ -1362,3 +1362,99 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 18px; border: 0; bo
 .adm-invbox { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
 .adm-invbox[hidden] { display: none; }
 .demo-bar { position: fixed; left: 50%; bottom: 8px; transform: translateX(-50%); z-index: 50; padding: 4px 10px; background: #ff2bd6; color: #07040f; font: 400 10px/1.4 var(--pix); text-transform: uppercase; pointer-events: none; }
+
+/* ---------- S-2528: câmera (webcam) no canal de voz ----------
+   Sem tela no palco: mosaico 16:9 que ocupa o espaço. Com tela: faixa de quadros pequenos embaixo dela (a tela é o principal). */
+.dock-cam { color: var(--muted); }
+.dock-cam[aria-pressed="true"], .dock-cam[aria-pressed="true"]:hover { --fr: var(--fr-cyan); color: var(--ink); filter: drop-shadow(0 4px 0 #007c86); }
+.dock-cam[aria-pressed="true"]:active { transform: translateY(4px); filter: none; }
+.dock-cam.is-busy { color: var(--yel); }
+.dock-cam.is-busy .ic { animation: blink .6s steps(1) infinite; }
+.dock-caret { --fr: var(--fr-dark); --u: 2px; display: inline-grid; place-items: center; width: 34px; height: 54px; border: calc(var(--u) * 3) solid transparent; border-image: var(--fr) 3 fill; background: none; color: var(--muted); cursor: pointer; filter: drop-shadow(0 4px 0 #2a2160); }
+.dock-caret:hover, .dock-caret[aria-expanded="true"] { --fr: var(--fr-dark-hi); color: var(--cyan); }
+.dock-caret:active { transform: translateY(4px); filter: none; }
+.dock .dock-caret .ic { width: 14px; height: 14px; }
+.pop-cam { left: 0; right: auto; width: 300px; }
+.st-cam { display: none; color: var(--cyan); }
+.is-cam .st-cam { display: inline-flex; }
+
+.cams { flex: none; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; z-index: 2; }
+.cam-list { display: flex; min-width: 0; min-height: 0; }
+.cam { position: relative; flex: none; aspect-ratio: 16 / 9; overflow: hidden; background: #0a0716; border: var(--u) solid var(--line); box-shadow: calc(var(--u) * 2) calc(var(--u) * 2) 0 #000; animation: rise .2s steps(3); transition: border-color .12s; }
+.cam:has(> .avatar.speaking) { border-color: var(--ok); box-shadow: calc(var(--u) * 2) calc(var(--u) * 2) 0 #000, 0 0 22px #39ff8859; }
+.cam video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #0a0716; opacity: 0; }
+.cam.has-pic video { opacity: 1; }
+.cam.is-flip video { transform: scaleX(-1); }
+.cam.is-tall video, .cam:fullscreen video { object-fit: contain; }
+.cam.is-paused video, .cam.is-wait video { opacity: 0; }
+.cam > .avatar { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: var(--cav, 72px); height: var(--cav, 72px); font-size: calc(var(--cav, 72px) * .36); visibility: hidden; }
+.cam:not(.has-pic) > .avatar, .cam.is-paused > .avatar, .cam.is-wait > .avatar { visibility: visible; }
+.cam-say { position: absolute; left: 8px; right: 8px; top: 8px; z-index: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; color: var(--muted); font-size: 20px; line-height: 1; }
+.cam-tag { position: absolute; left: 6px; bottom: 6px; z-index: 1; display: inline-flex; align-items: center; gap: 8px; max-width: calc(100% - 12px); padding: 4px 9px 5px; background: #07040fd9; font-size: 22px; line-height: 1; }
+.cam-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.people .st { padding-right: 2px; }
+.cam-tag .st-mic { flex: none; width: 16px; height: 16px; color: #ff8fa3; }
+.cam .js-full { position: absolute; right: 6px; bottom: 6px; z-index: 2; width: 36px; height: 36px; min-width: 0; min-height: 0; background: #07040fd9; color: var(--text); }
+.cam .js-full:hover { background: var(--panel-2); color: var(--cyan); }
+.cam:not(:fullscreen) .cam-tag { max-width: calc(100% - 54px); }
+@media (hover: hover) {
+  .cam:not(:fullscreen) .js-full { opacity: 0; }
+  .cam:not(:fullscreen):hover .js-full, .cam .js-full:focus-visible { opacity: 1; }
+}
+.cam:fullscreen { border: 0; box-shadow: none; background: #000; aspect-ratio: auto; animation: none; }
+.cam:fullscreen .cam-tag { left: 18px; bottom: 18px; }
+.cam:fullscreen .js-full { right: 18px; bottom: 18px; width: 46px; height: 46px; }
+.cam:fullscreen .cam-tag, .cam:fullscreen .js-full { transition: opacity .25s ease; }
+.cam:fullscreen.fs-idle .cam-tag, .cam:fullscreen.fs-idle .js-full { opacity: 0; }
+.cam:fullscreen.fs-idle, .cam:fullscreen.fs-idle * { cursor: none; }
+
+/* faixa: com tela no palco */
+.voice-col[data-cams="strip"] .cams { padding: 0 14px 12px; }
+.voice-col[data-cams="strip"] .cam-list { --cav: 48px; gap: 10px; overflow-x: auto; justify-content: safe center; padding: 2px 8px 8px 2px; }
+.voice-col[data-cams="strip"] .cam { height: clamp(92px, 15vh, 158px); }
+.voice-col[data-cams="strip"] .cam-tag { left: 4px; bottom: 4px; padding: 3px 7px 4px; font-size: 19px; }
+.voice-col[data-cams="strip"] .cam .js-full { right: 4px; bottom: 4px; width: 30px; height: 30px; }
+.voice-col[data-cams="strip"] .cam-say { font-size: 17px; top: 6px; }
+.cam-fold { display: none; align-items: center; align-self: center; gap: 8px; min-height: 26px; padding: 0 10px; border: 0; background: none; color: var(--faint); font: 400 8px/1 var(--pix); text-transform: uppercase; cursor: pointer; }
+.cam-fold:hover { color: var(--cyan); }
+.cam-fold .ic { width: 12px; height: 12px; transform: scaleY(-1); }
+.cams.is-fold .cam-fold .ic { transform: none; }
+.voice-col[data-cams="strip"] .cam-fold { display: inline-flex; }
+.voice-col[data-cams="strip"] .cams.is-fold { padding-bottom: 4px; }
+.voice-col[data-cams="strip"] .cams.is-fold .cam-list { display: none; }
+.voice-col[data-cams="strip"] .stage.has-focus .tile:not(.focused) { height: 104px; }
+.voice-col[data-cams="strip"] .stage.has-focus .tile.focused { height: calc(100% - 118px); }
+.voice-col[data-cams="strip"] .stage.has-focus.only-one .tile.focused { height: 100%; }
+
+/* mosaico: sem tela no palco (ou foco nas pessoas). Quem está sem câmera segue no cartão de avatar, embaixo */
+.voice-col[data-cams="grid"] > .cams { flex: 1 1 0; min-height: 120px; padding: 14px; background:
+    linear-gradient(#3a2f7333 3px, transparent 3px) 0 0 / 48px 48px,
+    linear-gradient(90deg, #3a2f7333 3px, transparent 3px) 0 0 / 48px 48px; }
+.voice-col[data-cams="grid"] .cam-list { --cav: clamp(64px, 9vw, 112px); flex: 1; flex-wrap: wrap; gap: 12px; align-content: center; justify-content: center; overflow: hidden auto; }
+.voice-col[data-cams="grid"] .cam { width: var(--cw, 320px); }
+.voice-col[data-cams="grid"] > .stage { order: 1; flex: 0 1 auto; max-height: 42%; padding-block: 0 10px; background: none; overflow: hidden auto; }
+.voice-col[data-cams="grid"] > .dj { order: 2; }
+.voice-col[data-cams="grid"] > .dock-wrap { order: 3; }
+.voice-col[data-cams="grid"] > .stage.all-cams { display: none; }
+.voice-col[data-cams="grid"] .empty { width: 100%; align-self: start; padding: 4px; border-image: none; }
+.voice-col[data-cams="grid"] .empty > :not(.voice-grid) { display: none; }
+.voice-col[data-cams="grid"] .voice-grid { margin-top: 0; }
+.voice-col[data-cams="grid"] .vcard.is-cam:not(.is-stopped) { display: none; } /* parei de assistir a tela dela: o cartão fica, com o botão Assistir */
+.room[data-focus="people"] .voice-col[data-cams="grid"] .vcard { --av: 64px; width: 112px; padding: 12px 8px 10px; gap: 10px; }
+.room[data-focus="people"] .voice-col[data-cams="grid"] .vname { font-size: 22px; }
+
+@container (max-width: 1100px) { .dock-caret { height: 46px; width: 30px; } }
+@container (max-width: 560px) {
+  .voice-col[data-cams="strip"] .cams, .cams { padding: 0; }
+}
+@media (max-width: 720px) {
+  .pop-cam { position: fixed; left: 8px; right: 8px; bottom: 184px; width: auto; }
+  .voice-col[data-cams="strip"] .cams { padding: 0 8px 6px; }
+  .voice-col[data-cams="strip"] .cam { height: 92px; }
+  .voice-col[data-cams="grid"] > .cams { padding: 8px; }
+  .cam-fold { min-height: 44px; font-size: 9px; }
+}
+@media (max-height: 560px) {
+  .voice-col[data-cams="strip"] .cam { height: 72px; }
+}
+@media (prefers-reduced-motion: reduce) { .cam, .dock-cam.is-busy .ic { animation: none; } .cam { transition: none; } }

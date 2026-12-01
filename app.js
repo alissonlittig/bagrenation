@@ -318,6 +318,8 @@
         // voz
         audio: document.body.appendChild(Object.assign(document.createElement('audio'), { autoplay: true })),
         vpc: null, vsend: null, vq: [], vAt: 0, vfails: 0,
+        // câmera (S-2528): o que a pessoa anunciou, a conexão que leva a minha e a que traz a dela
+        camCap: false, camOn: false, camPaused: false, camOut: null, camIn: null, camStream: null, camFails: 0, camAt: 0, camWant: 0,
         vmuted: false, vdeaf: false, talking: false, ping: null, lat: null, vinfo: '', vprev: null };
       peers.set(id, e);
     }
@@ -336,7 +338,7 @@
   }
 
   // voice: só o canal de sempre, para a versão antiga (que não conhece vch) não tentar falar com outro canal
-  const hello = () => ({ t: 'hello', uid: myUid, name: myName, av: myAv, voice: inVoice && myVch === 'voz', vch: inVoice ? myVch : '', sharing: !!local, muted: voice.muted || !voice.track, deaf: voice.deaf, talking: voice.talking });
+  const hello = () => ({ t: 'hello', uid: myUid, name: myName, av: myAv, voice: inVoice && myVch === 'voz', vch: inVoice ? myVch : '', sharing: !!local, muted: voice.muted || !voice.track, deaf: voice.deaf, talking: voice.talking, cam: !!cam.track, camPaused: cam.paused });
   function send(e, msg) { if (e.conn && e.conn.open) e.conn.send(msg); }
   function broadcast(msg) { for (const e of peers.values()) send(e, msg); }
 
@@ -368,6 +370,10 @@
         else if (!first && (after || !inVoice) && MOB && MOB.hidden()) MOB.notify(`${e.name} entrou ${where}`);
       }
       if (!e.sharing) { e.stopped = false; removeStream(e); }
+      e.camCap = typeof d.cam === 'boolean'; // versão antiga não manda o campo: não recebe oferta de câmera
+      e.camOn = d.cam === true && !!e.vch;
+      e.camPaused = e.camOn && d.camPaused === true;
+      if (!e.camOn) camShutIn(e);
       if (e.tile) e.tile.setName(e.name);
       linkVoice(e);
       renderPeople();
@@ -397,6 +403,8 @@
       if (!e.vpc || !d.c || typeof d.c !== 'object' || e.vq.length > 60) return;
       e.vq.push(d.c);
       voiceFlush(e);
+    } else if (d.t === 'cam') {
+      onCam(e, d);
     } else if (d.t === 'bye') {
       dropPeer(e.id);
     }
@@ -411,6 +419,7 @@
     if (e.out) e.out.close();
     removeStream(e);
     voiceClose(e);
+    camDrop(e);
     e.audio.remove();
     if (e.named && withMe(e) && !silent && !leaving) { note(`${e.name} saiu do canal de voz`); sfx('out'); }
     renderPeople();
@@ -422,10 +431,12 @@
     if (!withMe(e) || !e.conn || !e.conn.open) return;
     if (myId > e.id && !e.vpc) voiceStart(e); // quem tem o maior ID oferece
     if (local && !e.out) callPeer(e);
+    if (cam.track && !e.camOut) camOffer(e);
   }
   function offVoice(e) { // a pessoa (ou eu) saiu do canal: fecha voz e tela com ela
     voiceClose(e);
     removeStream(e);
+    camDrop(e);
     e.stopped = false; e.nowatch = false; e.talking = false;
     if (e.out) { const c = e.out; e.out = null; c.close(); }
   }
@@ -445,10 +456,13 @@
     broadcast(hello());
     for (const e of peers.values()) linkVoice(e);
     renderVoice(); layout();
+    camDevices();
   }
   function leaveVoice(swapping) {
     if (!inVoice) return;
     stopShare();
+    camClose(true); // o hello logo abaixo já sai sem câmera
+    if ($('camDlg').open) $('camDlg').close();
     inVoice = false;
     myVch = '';
     vcSend(); // S-0059
@@ -656,6 +670,7 @@
     renderShareUi();
     renderPeople();
     layout();
+    camTuneAll();
     band.n = 0; band.warned = ''; $('qWarn').hidden = true;
     renderQuality();
     if (leak) toast(DESK ? 'Este Windows não separa o som do BAGRENATION: quem assiste pode ouvir a própria voz. Atualize o Windows ou compartilhe a janela do jogo/vídeo.'
@@ -754,6 +769,343 @@
     if (call) call.close();
     if (e.tile) { e.tile.destroy(); e.tile = null; layout(); }
   }
+
+  // ---------- câmera (S-2528) ----------
+  // Webcam no canal de voz, ao lado da voz e da tela. Cada câmera vai por uma conexão própria (só vídeo, uma por pessoa e por
+  // direção), negociada pelo canal de dados. Não uso peer.call: a versão 1.9.3 trataria a chamada como tela compartilhada.
+  // Versão antiga ignora as mensagens 'cam' e não recebe oferta (só ofereço a quem diz no hello que sabe o que é câmera).
+  // Sem tela no palco as câmeras viram mosaico grande; com tela, uma faixa de quadros pequenos embaixo dela.
+  const CAN_CAM = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && typeof RTCPeerConnection !== 'undefined');
+  const PHONE = !!MOB || /Android|iPhone|iPad/i.test(navigator.userAgent);
+  const cam = {
+    track: null, stream: null, // câmera ligada
+    id: store('vcam') || '',   // aparelho escolhido (lembrado)
+    busy: false, seq: 0,       // abertura em andamento; seq muda a cada abrir/fechar e invalida a anterior
+    paused: false, back: false, // celular com o app atrás: a câmera para e os outros veem o avatar
+    devs: [], mine: null, key: '',
+    fold: store('camfold') === '1', // faixa recolhida
+  };
+  const camStreams = new WeakMap(); // faixa recebida -> MediaStream do quadro
+
+  const camName = (d, i) => { // o Android chama de "camera2 1, facing front"
+    const l = d.label || '';
+    if (/facing front/i.test(l)) return 'Câmera frontal';
+    if (/facing back/i.test(l)) return `Câmera traseira${/camera2? 0\b/i.test(l) ? '' : ` (${i + 1})`}`;
+    return l.replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i, '') || `Câmera ${i + 1}`;
+  };
+  async function camDevices() {
+    if (!CAN_CAM || !navigator.mediaDevices.enumerateDevices) return;
+    const devs = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+    cam.devs = devs.filter((d) => d.kind === 'videoinput' && d.deviceId); // sem permissão os ids vêm vazios
+    renderCamUi();
+  }
+  function camCurrent() { return (cam.track && cam.track.getSettings().deviceId) || cam.id; }
+
+  function camAsk(id) { // pedido de câmera ao sistema: 720p a 30 fps
+    return navigator.mediaDevices.getUserMedia({
+      video: {
+        width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 },
+        ...(id ? { deviceId: { exact: id } } : { facingMode: 'user' }),
+      },
+    });
+  }
+  function camSay(err) {
+    const n = err && err.name;
+    if (n === 'NotAllowedError' || n === 'SecurityError') {
+      toast(MOB ? 'Câmera sem permissão. Libere em Configurações do Android > Apps > BAGRENATION > Permissões.'
+        : DESK ? 'O Windows bloqueou a câmera. Libere em Configurações > Privacidade e segurança > Câmera.'
+          : 'O navegador bloqueou a câmera. Libere no cadeado da barra de endereço.', 8000);
+    } else if (n === 'NotFoundError' || n === 'OverconstrainedError') toast('Nenhuma câmera encontrada.', 6000);
+    else if (n === 'NotReadableError' || n === 'AbortError') toast('A câmera está em uso por outro programa. Feche o outro e tente de novo.', 7000);
+    else { console.warn('BAGRENATION: câmera falhou', err); toast('Não foi possível abrir a câmera.', 6000); }
+  }
+
+  // Liga a câmera ou troca para o aparelho `id`. A permissão só é pedida aqui, no clique.
+  async function camOpen(id) {
+    if (!CAN_CAM || cam.busy || !inVoice) return;
+    const seq = ++cam.seq;
+    const old = cam.track;
+    const oldId = old ? camCurrent() : '';
+    const want = id === undefined ? cam.id : id;
+    cam.busy = true;
+    renderCamUi();
+    let stream = null, fail = null;
+    if (old) { old.onended = null; old.stop(); } // o Android não abre duas câmeras ao mesmo tempo
+    try {
+      stream = await camAsk(want).catch((err) => { // a câmera lembrada sumiu (desplugada): usa outra
+        if (!want || old || !['NotFoundError', 'OverconstrainedError'].includes(err.name)) throw err;
+        return camAsk('');
+      });
+    } catch (err) {
+      fail = err;
+      if (old && seq === cam.seq) stream = await camAsk(oldId).catch(() => null); // a troca falhou: volta para a de antes
+    }
+    cam.busy = false;
+    if (seq !== cam.seq || !inVoice) { // desligou ou saiu do canal durante o pedido
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      renderCamUi();
+      return;
+    }
+    if (fail) camSay(fail);
+    if (!stream) { if (old) camClose(); else renderCamUi(); return; }
+    const track = stream.getVideoTracks()[0];
+    track.contentHint = 'motion';
+    cam.track = track;
+    cam.stream = stream;
+    cam.back = false;
+    track.onended = () => { // desplugada, ou o celular tirou a câmera com o app atrás
+      if (cam.track !== track) return;
+      const back = PHONE && document.hidden;
+      camClose();
+      cam.back = back;
+      if (!back) toast('A câmera foi desconectada.', 6000);
+    };
+    if (!fail && id !== undefined) { cam.id = id; store('vcam', id); }
+    camPause();
+    for (const e of peers.values()) {
+      if (e.camOut) e.camOut.sender.replaceTrack(track).catch(() => camOffer(e)); // trocar de câmera não renegocia
+      else camOffer(e);
+    }
+    broadcast(hello());
+    camTuneAll();
+    camDevices();
+    renderPeople();
+  }
+  function camClose(silent) {
+    cam.seq++;
+    cam.back = false;
+    cam.paused = false;
+    const t = cam.track;
+    cam.track = cam.stream = null;
+    if (t) { t.onended = null; t.stop(); }
+    for (const e of peers.values()) camShutOut(e);
+    if (t && !silent) broadcast(hello());
+    renderCamUi();
+    if (t) renderPeople();
+  }
+  function camPause() { // celular com o app atrás: quadro preto para ninguém, o avatar no lugar
+    const p = PHONE && !!cam.track && document.hidden;
+    if (cam.track) cam.track.enabled = !p;
+    if (p === cam.paused) return;
+    cam.paused = p;
+    broadcast(hello());
+    renderPeople();
+  }
+  function camClick() {
+    if (cam.busy) return;
+    if (cam.track) { camClose(); return; }
+    if (DESK && store('camok') !== '1') { $('camDlg').returnValue = ''; $('camDlg').showModal(); return; } // app de PC: 1ª vez pergunta aqui
+    camOpen();
+  }
+
+  // --- conexões ---
+  const camPc = () => new RTCPeerConnection(Peer.pcConfig());
+  function camShut(l) { if (l) { l.pc.onicecandidate = l.pc.onconnectionstatechange = l.pc.ontrack = null; l.pc.close(); } }
+  function camShutOut(e) { const l = e.camOut; e.camOut = null; camShut(l); }
+  function camShutIn(e) { const l = e.camIn; e.camIn = null; e.camStream = null; camShut(l); }
+  function camDrop(e) { camShutOut(e); camShutIn(e); e.camFails = 0; }
+  function camFlush(l) {
+    if (!l.pc.remoteDescription) return;
+    for (const c of l.queue.splice(0)) l.pc.addIceCandidate(c).catch(() => {});
+  }
+  function camOffer(e) { // mando a minha câmera para esta pessoa
+    if (!cam.track || !e.camCap || !withMe(e) || !e.conn || !e.conn.open) return;
+    camShutOut(e);
+    const l = { pc: camPc(), cid: randomCode(10), queue: [], at: Date.now() };
+    const pc = l.pc;
+    e.camOut = l;
+    e.camAt = Date.now();
+    l.sender = pc.addTransceiver(cam.track, { direction: 'sendonly', streams: [cam.stream] }).sender;
+    pc.onicecandidate = (ev) => { if (ev.candidate && e.camOut === l) send(e, { t: 'cam', k: 'i', c: l.cid, i: ev.candidate.toJSON() }); };
+    pc.onconnectionstatechange = () => {
+      if (e.camOut !== l) return;
+      if (pc.connectionState === 'connected') { e.camFails = 0; cam.key = ''; camTuneAll(); }
+      if (pc.connectionState === 'failed') { camShutOut(e); e.camFails++; cam.key = ''; camTuneAll(); } // nova tentativa na manutenção periódica
+    };
+    pc.createOffer()
+      .then((o) => pc.setLocalDescription(o))
+      .then(() => { if (e.camOut === l) send(e, { t: 'cam', k: 'o', c: l.cid, sdp: pc.localDescription.sdp }); })
+      .catch((err) => { console.warn('BAGRENATION: oferta da câmera falhou', err); if (e.camOut === l) camShutOut(e); });
+  }
+  async function camAnswer(e, d) { // a pessoa está mandando a câmera dela
+    camShutIn(e);
+    const l = { pc: camPc(), cid: d.c, queue: [], at: Date.now() };
+    const pc = l.pc;
+    e.camIn = l;
+    pc.onicecandidate = (ev) => { if (ev.candidate && e.camIn === l) send(e, { t: 'cam', k: 'i', c: l.cid, i: ev.candidate.toJSON() }); };
+    pc.ontrack = (ev) => {
+      if (e.camIn !== l) return;
+      if (!camStreams.has(ev.track)) camStreams.set(ev.track, new MediaStream([ev.track]));
+      e.camStream = camStreams.get(ev.track);
+      renderPeople();
+    };
+    pc.onconnectionstatechange = () => {
+      if (e.camIn !== l) return;
+      if (pc.connectionState === 'failed') camShutIn(e);
+      renderPeople();
+    };
+    try {
+      await pc.setRemoteDescription({ type: 'offer', sdp: d.sdp });
+      await pc.setLocalDescription(await pc.createAnswer());
+      if (e.camIn !== l) return;
+      send(e, { t: 'cam', k: 'a', c: l.cid, sdp: pc.localDescription.sdp });
+      camFlush(l);
+    } catch (err) {
+      console.warn('BAGRENATION: câmera recebida não abriu', err);
+      if (e.camIn === l) { camShutIn(e); renderPeople(); }
+    }
+  }
+  function onCam(e, d) {
+    if (d.k === 'w') { if (cam.track && (!e.camOut || Date.now() - e.camOut.at > Math.min(60000, 5000 * (1 + e.camFails)))) camOffer(e); return; } // "não recebi sua câmera"
+    if (typeof d.c !== 'string' || d.c.length > 24) return;
+    const out = e.camOut && e.camOut.cid === d.c ? e.camOut : null;
+    const inn = e.camIn && e.camIn.cid === d.c ? e.camIn : null;
+    if (d.k === 'i') {
+      const l = out || inn;
+      if (!l || !d.i || typeof d.i !== 'object' || l.queue.length > 60) return;
+      l.queue.push(d.i);
+      camFlush(l);
+      return;
+    }
+    if (typeof d.sdp !== 'string' || d.sdp.length > 40000) return;
+    if (d.k === 'o') { if (withMe(e) && e.camOn) camAnswer(e, d); } else if (d.k === 'a' && out && out.pc.signalingState === 'have-local-offer') {
+      out.pc.setRemoteDescription({ type: 'answer', sdp: d.sdp })
+        .then(() => { if (e.camOut === out) camFlush(out); })
+        .catch((err) => { console.warn('BAGRENATION: resposta da câmera recusada', err); if (e.camOut === out) camShutOut(e); });
+    }
+  }
+  function camCheck(now) { // manutenção periódica: câmera anunciada que não chegou, ou que eu não consegui mandar
+    for (const e of peers.values()) {
+      if (!withMe(e)) continue;
+      const wait = Math.min(60000, 8000 * (1 + (e.camFails || 0)));
+      if (cam.track && e.camCap && (!e.camOut || e.camOut.pc.connectionState === 'closed') && now - (e.camAt || 0) > wait) camOffer(e);
+      if (!e.camOn || e.camPaused) continue;
+      const st = e.camIn && e.camIn.pc.connectionState;
+      const stuck = !e.camIn || st === 'disconnected' || st === 'failed' || (st !== 'connected' && now - e.camIn.at > 10000);
+      if (stuck && now - (e.camWant || 0) > 9000) { e.camWant = now; send(e, { t: 'cam', k: 'w' }); }
+    }
+  }
+  // Quanto mando para cada pessoa: cai com mais gente e quando há tela no palco (a tela é o principal).
+  function camTuneAll() {
+    const outs = [...peers.values()].filter((e) => e.camOut && e.camOut.pc.connectionState === 'connected');
+    if (!cam.track || !outs.length) { cam.key = ''; return; }
+    const screen = !!local || [...peers.values()].some((e) => e.sharing && withMe(e));
+    const n = outs.length;
+    const [lines, kbps] = screen ? (n <= 2 ? [480, 600] : [360, 400]) : n <= 1 ? [720, 1600] : n <= 3 ? [540, 900] : [360, 450];
+    const s = cam.track.getSettings();
+    const short = Math.min(s.width || 1280, s.height || 720);
+    const scale = Math.max(1, short / lines);
+    const key = `${n}|${kbps}|${scale}|${!!local}|${cam.track.id}`;
+    if (key === cam.key) return;
+    cam.key = key;
+    for (const e of outs) {
+      const sender = e.camOut.sender;
+      const params = sender.getParameters();
+      if (!params.encodings || !params.encodings.length) { cam.key = ''; continue; }
+      Object.assign(params.encodings[0], { maxBitrate: kbps * 1000, maxFramerate: 30, scaleResolutionDownBy: scale, priority: local ? 'very-low' : 'low', networkPriority: 'low' });
+      params.degradationPreference = 'balanced';
+      sender.setParameters(params).catch((err) => console.warn('BAGRENATION: ajuste da câmera não aplicado', err));
+    }
+  }
+
+  // --- interface ---
+  function renderCamUi() {
+    const on = !!cam.track;
+    const b = $('camBtn');
+    b.hidden = !CAN_CAM;
+    b.setAttribute('aria-pressed', String(on));
+    b.classList.toggle('is-busy', cam.busy);
+    b.setAttribute('aria-label', cam.busy ? 'Abrindo a câmera…' : on ? 'Desligar a câmera' : 'Ligar a câmera');
+    b.title = b.getAttribute('aria-label');
+    setIcon($('camIcon'), on ? 'cam' : 'cam-off');
+    const many = inVoice && cam.devs.length > 1; // só aparece quem tem o que escolher
+    $('camPickBtn').hidden = !many;
+    if (!many && !$('camPop').hidden) togglePop('camPop', false);
+    const sel = $('camSelect');
+    const list = cam.devs.map((d, i) => [d.deviceId, camName(d, i)]);
+    const k = JSON.stringify(list);
+    if (sel.dataset.k !== k) { sel.dataset.k = k; sel.replaceChildren(...list.map(([id, n]) => new Option(n, id))); }
+    const cur = camCurrent();
+    if (list.some(([id]) => id === cur)) sel.value = cur;
+    sel.disabled = cam.busy;
+  }
+  function camTile(p) {
+    const el = $('camTpl').content.firstElementChild.cloneNode(true);
+    el.dataset.id = p.id;
+    const video = el.querySelector('video');
+    video.muted = true; // o som é da voz, nunca daqui
+    video.addEventListener('resize', () => el.classList.toggle('is-tall', video.videoHeight > video.videoWidth));
+    video.addEventListener('playing', () => el.classList.add('has-pic'));
+    el.querySelector('.js-full').addEventListener('click', () => toggleFull(el));
+    el.addEventListener('dblclick', (ev) => { if (!ev.target.closest('button')) toggleFull(el); });
+    return el;
+  }
+  function renderCams(all) { // um quadro por câmera ligada no meu canal de voz
+    const ul = $('camList');
+    const list = inVoice ? all.filter((p) => p.cam) : [];
+    for (const el of [...ul.children]) {
+      if (list.some((p) => p.id === el.dataset.id)) continue;
+      if (document.fullscreenElement === el) document.exitFullscreen().catch(() => {});
+      el.querySelector('video').srcObject = null;
+      el.remove();
+    }
+    for (const p of list) {
+      let el = [...ul.children].find((x) => x.dataset.id === p.id);
+      if (!el) { el = camTile(p); if (p.you) ul.prepend(el); else ul.append(el); }
+      const video = el.querySelector('video');
+      const stream = p.you ? cam.stream : p.e.camStream;
+      if (video.srcObject !== (stream || null)) {
+        video.srcObject = stream || null;
+        el.classList.remove('has-pic');
+        if (stream) video.play().catch(() => {});
+      }
+      const st = !p.you && p.e.camIn && p.e.camIn.pc.connectionState;
+      const wait = !p.camPaused && !p.you && (!stream || st !== 'connected');
+      el.classList.toggle('is-me', !!p.you);
+      el.classList.toggle('is-flip', !!p.you && cam.track.getSettings().facingMode !== 'environment'); // minha prévia espelhada, como num espelho
+      el.classList.toggle('is-paused', !!p.camPaused);
+      el.classList.toggle('is-wait', wait);
+      el.classList.toggle('is-muted', !!p.muted);
+      const av = el.querySelector('.avatar');
+      paintAvatar(av, p.name, p.av);
+      av.classList.toggle('speaking', !!p.talking);
+      const label = p.you ? `${p.name} (você)` : p.name;
+      el.querySelector('.cam-name').textContent = label;
+      el.querySelector('.cam-say').textContent = p.camPaused ? 'câmera pausada' : wait ? 'conectando a câmera…' : '';
+      const full = el.querySelector('.js-full');
+      if (document.fullscreenElement !== el) { full.title = `Tela cheia: câmera de ${label}`; full.setAttribute('aria-label', full.title); }
+      el.setAttribute('aria-label', `Câmera de ${label}`);
+    }
+    camLayout();
+    camTuneAll();
+  }
+  function camLayout() {
+    const box = $('cams');
+    const n = $('camList').children.length;
+    const col = box.parentElement;
+    const dj = !$('dj').hidden && focusOn() !== 'screen'; // no foco na tela o DJ some por CSS
+    const strip = focusOn() !== 'people' && (!!$('stage').querySelector('.tile') || (dj && col.clientWidth <= 1080));
+    const mode = !n ? '' : strip ? 'strip' : 'grid';
+    box.hidden = !n;
+    if (mode) col.dataset.cams = mode; else delete col.dataset.cams;
+    $('stage').classList.toggle('all-cams', mode === 'grid' && ![...$('voiceGrid').children].some((el) => !el.classList.contains('is-cam') || el.classList.contains('is-stopped')));
+    box.classList.toggle('is-fold', mode === 'strip' && cam.fold);
+    $('camFold').setAttribute('aria-expanded', String(!cam.fold));
+    $('camFoldText').textContent = `${cam.fold ? 'Mostrar' : 'Ocultar'} ${n === 1 ? 'câmera' : `${n} câmeras`}`;
+    if (mode === 'grid') camFit(n);
+  }
+  function camFit(n = $('camList').children.length) { // mosaico: o maior quadro 16:9 que cabe n vezes no espaço
+    const ul = $('camList');
+    const w = ul.clientWidth, h = ul.clientHeight, gap = 12;
+    if (!n || !w || !h) return;
+    let best = 0;
+    for (let c = 1; c <= n; c++) {
+      const r = Math.ceil(n / c);
+      best = Math.max(best, Math.min((w - gap * (c - 1)) / c, ((h - gap * (r - 1)) / r) * (16 / 9)));
+    }
+    ul.style.setProperty('--cw', `${Math.max(120, Math.floor(best) - 1)}px`);
+  }
+  if (window.ResizeObserver) new ResizeObserver(() => { if ($('camList').parentElement.parentElement.dataset.cams === 'grid') camFit(); }).observe($('camList'));
 
   // ---------- uma tela no palco ----------
   function makeTile(e) { // e = membro remoto, ou null para a minha prévia
@@ -879,20 +1231,20 @@
   }
   function fsWake() {
     const t = document.fullscreenElement;
-    if (!t || !t.classList.contains('tile')) return;
+    if (!t || !t.matches('.tile, .cam')) return;
     t.classList.remove('fs-idle');
     clearTimeout(fsTimer);
-    fsTimer = setTimeout(() => { if (t.querySelector('.tile-bar:hover')) fsWake(); else t.classList.add('fs-idle'); }, 2500);
+    fsTimer = setTimeout(() => { if (t.querySelector('.tile-bar:hover, .js-full:hover')) fsWake(); else t.classList.add('fs-idle'); }, 2500);
   }
   document.addEventListener('fullscreenchange', () => {
     const t = document.fullscreenElement;
-    for (const x of document.querySelectorAll('.tile')) {
+    for (const x of document.querySelectorAll('.tile, .cam')) {
       const on = x === t;
       x.classList.toggle('is-full', on);
       if (!on) x.classList.remove('fs-idle');
       const b = x.querySelector('.js-full');
       setIcon(b.querySelector('use'), on ? 'full-exit' : 'full');
-      b.setAttribute('aria-label', on ? 'Sair da tela cheia (Esc)' : `Tela cheia: ${x.querySelector('.tile-name').textContent}`);
+      b.setAttribute('aria-label', on ? 'Sair da tela cheia (Esc)' : `Tela cheia: ${x.querySelector('.tile-name, .cam-name').textContent}`);
       b.title = b.getAttribute('aria-label');
     }
     clearTimeout(fsTimer);
@@ -903,7 +1255,7 @@
   });
   for (const t of ['pointermove', 'pointerdown', 'keydown', 'wheel']) document.addEventListener(t, fsWake, { passive: true, capture: true });
   document.addEventListener('keydown', (ev) => { // Esc sai mesmo onde o navegador/WebView não tira sozinho
-    if (ev.key === 'Escape' && document.fullscreenElement && document.fullscreenElement.classList.contains('tile')) document.exitFullscreen().catch(() => {});
+    if (ev.key === 'Escape' && document.fullscreenElement && document.fullscreenElement.matches('.tile, .cam')) document.exitFullscreen().catch(() => {});
   });
 
   function layout() {
@@ -920,6 +1272,7 @@
     stage.classList.toggle('only-one', n === 1);
     for (const t of tiles) t.querySelector('.js-focus').setAttribute('aria-pressed', String(t.classList.contains('focused')));
     renderFocus(tiles);
+    camLayout();
   }
 
   // ---------- modo foco: esconde lateral, #chat e barras; fica só o canal de voz ----------
@@ -1050,7 +1403,7 @@
     const olist = $('online');
     const grid = $('voiceGrid');
     const all = [{
-      id: 'me', name: myName, av: myAv, you: true, invoice: inVoice, vch: myVch, sharing: !!local, talking: voice.talking,
+      id: 'me', name: myName, av: myAv, you: true, invoice: inVoice, vch: myVch, sharing: !!local, cam: !!cam.track, camPaused: cam.paused, talking: voice.talking,
       muted: inVoice && (voice.muted || !voice.track), deaf: inVoice && voice.deaf, off: inVoice && !voice.track,
       sub: !inVoice ? 'online' : !voice.track ? (voice.err ? 'sem microfone' : 'ligando o microfone…')
         : voice.deaf ? 'som desligado' : voice.muted ? 'microfone mudo'
@@ -1061,7 +1414,7 @@
       const on = !!e.vpc && e.vpc.connectionState === 'connected';
       const linked = withMe(e);
       all.push({
-        id: e.id, name: e.name, av: e.av, e, invoice: e.invoice, vch: e.vch, sharing: e.sharing, stopped: e.stopped, talking: e.invoice && e.talking,
+        id: e.id, name: e.name, av: e.av, e, invoice: e.invoice, vch: e.vch, sharing: e.sharing, stopped: e.stopped, cam: e.camOn, camPaused: e.camPaused, talking: e.invoice && e.talking,
         muted: e.invoice && e.vmuted, deaf: e.invoice && e.vdeaf, off: linked && !on,
         sub: !e.invoice ? 'online' : !linked ? (e.vdeaf ? 'som desligado' : e.vmuted ? 'microfone mudo' : 'na voz')
           : !on ? 'conectando a voz…' : e.ping === null ? 'na voz' : `ping ${e.ping} ms · atraso ${e.lat} ms`,
@@ -1142,6 +1495,7 @@
         paintAvatar(el.querySelector('.avatar'), p.name, p.av);
         el.querySelector('.avatar').classList.toggle('speaking', p.talking);
         el.classList.toggle('is-live', p.sharing);
+        el.classList.toggle('is-cam', !!p.cam);
         el.classList.toggle('is-stopped', !!p.stopped);
         el.classList.toggle('is-muted', p.muted);
         el.classList.toggle('is-deaf', p.deaf);
@@ -1183,6 +1537,7 @@
     for (const b of $('empty').querySelectorAll('.js-share')) b.hidden = !inVoice || !CAN_SHARE;
     for (const b of document.querySelectorAll('.chan[data-ch]')) b.classList.toggle('is-in', inVoice && b.dataset.ch === myVch);
     renderTalk();
+    renderCams(all.filter((p) => p.you || (p.e && withMe(p.e))));
   }
   // ---------- membros (S-1357): Online / Ausente / Offline, como no Discord ----------
   // A lista vem do servidor do chat (todo mundo que já entrou, com o estado de agora). Quem está no canal de voz
@@ -2477,7 +2832,7 @@
   const personAt = (t) => {
     const tile = t.closest('.tile:not(.is-local)');
     if (tile) return [...peers.values()].find((e) => e.tile && e.tile.el === tile) || null;
-    const el = t.closest('.people li[data-id], .vcard[data-id], #focusFaces li[data-id]');
+    const el = t.closest('.people li[data-id], .vcard[data-id], .cam[data-id], #focusFaces li[data-id]');
     return el ? peers.get(el.dataset.id) || null : null;
   };
 
@@ -2912,7 +3267,7 @@
     const here = djHere();
     const upcoming = s ? s.q.slice(Math.max(0, s.i + 1)) : [];
     const show = $('room').dataset.view === 'voice' && (dj.pref === 'open' || (dj.pref === 'auto' && (!!cur || upcoming.length > 0)));
-    $('dj').hidden = !show;
+    if ($('dj').hidden === show) { $('dj').hidden = !show; camLayout(); }
     $('djBtn').setAttribute('aria-expanded', String(show));
     $('djBtn').classList.toggle('is-on', !!djCur(dj.st.get(myVch)));
     $('dj').classList.toggle('is-here', here);
@@ -3440,6 +3795,7 @@
       // voz que não fechou (ou caiu): quem oferece tenta de novo
       if (withMe(e) && myId > e.id && (!e.vpc || e.vpc.connectionState !== 'connected') && now - e.vAt > 15000) voiceStart(e);
     }
+    camCheck(now);
     if (dirConn && dirConn.open) {
       if (now - dirSeen > 20000) dirConn.close(); else dirConn.send({ t: 'ping' });
     } else if (!dirConn) joinDirectory();
@@ -3699,7 +4055,7 @@
   for (const b of document.querySelectorAll('.dlg .js-close')) b.addEventListener('click', () => b.closest('dialog').close());
   for (const d of document.querySelectorAll('.dlg')) d.addEventListener('click', (ev) => { if (ev.target === d) d.close(); }); // clique fora fecha
 
-  const POPS = { settings: 'settingsBtn', voicePop: 'voiceBtn', statusPop: 'statusBtn' }; // painel -> botão que abre
+  const POPS = { settings: 'settingsBtn', voicePop: 'voiceBtn', camPop: 'camPickBtn', statusPop: 'statusBtn' }; // painel -> botão que abre
   $('channels').addEventListener('click', (ev) => {
     const add = ev.target.closest('.chan-add');
     if (add) { openChanDlg(null, add.dataset.kind); return; }
@@ -3739,6 +4095,7 @@
     $(id).hidden = !open;
     $(POPS[id]).setAttribute('aria-expanded', String(open));
     if (id === 'voicePop') { if (open) { listDevices(); renderVoice(); } else micTest(false); }
+    if (id === 'camPop' && open) camDevices();
   }
   const toggleSettings = (open) => togglePop('settings', open);
   for (const [id, btn] of Object.entries(POPS)) {
@@ -3817,7 +4174,24 @@
     document.addEventListener('keyup', (ev) => { if (ev.code === voice.key) voice.keyDown = false; }, true);
     window.addEventListener('blur', () => { voice.keyDown = false; }); // o navegador só entrega teclas com a guia em foco
   }
-  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) navigator.mediaDevices.addEventListener('devicechange', listDevices);
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) navigator.mediaDevices.addEventListener('devicechange', () => { listDevices(); camDevices(); });
+
+  // ---------- eventos da câmera (S-2528) ----------
+  renderCamUi();
+  $('camBtn').addEventListener('click', camClick);
+  $('camSelect').addEventListener('change', () => {
+    const id = $('camSelect').value;
+    if (cam.track) camOpen(id); else { cam.id = id; store('vcam', id); } // desligada: só guarda a escolha, não abre a câmera
+  });
+  $('camFold').addEventListener('click', () => { cam.fold = !cam.fold; store('camfold', cam.fold ? '1' : '0'); camLayout(); });
+  $('camDlg').addEventListener('close', () => {
+    if ($('camDlg').returnValue !== 'yes' || !inVoice) return;
+    store('camok', '1');
+    camOpen();
+  });
+  document.addEventListener('visibilitychange', () => { // celular: app atrás pausa a câmera; voltou, ela volta sozinha
+    if (!document.hidden && cam.back && inVoice && !cam.track) { cam.back = false; camOpen(); } else camPause(); // 1 tentativa só: falhou, fica desligada
+  });
   for (const b of document.querySelectorAll('.js-share')) {
     b.addEventListener('click', () => (local && b === $('shareBtn') ? stopShare() : share()));
     if (!CAN_SHARE) b.hidden = true;
@@ -3900,6 +4274,7 @@
     if (ev.key !== 'Escape' || document.fullscreenElement || document.querySelector('dialog[open]')) return;
     if (!$('settings').hidden) { toggleSettings(false); $('settingsBtn').focus(); }
     else if (!$('voicePop').hidden) { togglePop('voicePop', false); $('voiceBtn').focus(); }
+    else if (!$('camPop').hidden) { togglePop('camPop', false); $('camPickBtn').focus(); }
     else if (!$('statusPop').hidden) { togglePop('statusPop', false); $('statusBtn').focus(); }
     else if (!$('msgMenu').hidden || !$('reactPop').hidden || !$('userMenu').hidden) closeMenus();
     else if (replyTo !== null) cancelReply();
@@ -3913,6 +4288,7 @@
       if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return true; }
       if (!$('settings').hidden) { toggleSettings(false); return true; }
       if (!$('voicePop').hidden) { togglePop('voicePop', false); return true; }
+      if (!$('camPop').hidden) { togglePop('camPop', false); return true; }
       if (!$('statusPop').hidden) { togglePop('statusPop', false); return true; }
       if (!$('msgMenu').hidden || !$('reactPop').hidden || !$('userMenu').hidden) { closeMenus(); return true; }
       if (replyTo !== null) { cancelReply(); return true; }
@@ -3932,8 +4308,8 @@
     if (!inVoice || $('room').dataset.view !== 'voice' || document.querySelector('dialog[open]')) return;
     if ((voice.mode === 'ptt' && voice.key === 'KeyF') || voice.muteKey === 'KeyF') return; // F já é a tecla de falar/mutar
     ev.preventDefault();
-    const over = document.fullscreenElement || $('stage').querySelector('.tile:hover'); // mouse em cima de uma tela: F = tela cheia dela
-    if (over && over.classList.contains('tile')) toggleFull(over); else toggleFocus();
+    const over = document.fullscreenElement || document.querySelector('.tile:hover, .cam:hover'); // mouse em cima de uma tela ou câmera: F = tela cheia dela
+    if (over && over.matches('.tile, .cam')) toggleFull(over); else toggleFocus();
   });
   document.addEventListener('keydown', (ev) => { // C retrai/mostra só o chat da direita (no canal de voz, tela larga)
     if (ev.code !== 'KeyC' || ev.repeat || ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey || pickingKey || typing(ev.target)) return;

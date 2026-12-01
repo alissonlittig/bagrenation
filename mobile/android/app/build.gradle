@@ -7,8 +7,8 @@ android {
         applicationId "io.github.alissonlittig.bagrenation"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode((project.findProperty('bagreVersionCode') ?: '10903') as int)
-        versionName(project.findProperty('bagreVersionName') ?: '1.9.3')
+        versionCode((project.findProperty('bagreVersionCode') ?: '10904') as int)
+        versionName(project.findProperty('bagreVersionName') ?: '1.9.4')
         // S-0069: de onde vem a atualização. A release usa só o GitHub; o teste do emulador passa -PbagreUpdApi/-PbagreUpdDl (servidor local)
         buildConfigField "String", "UPD_API", "\"${project.findProperty('bagreUpdApi') ?: 'https://api.github.com/repos/alissonlittig/bagrenation/releases/latest'}\""
         buildConfigField "String", "UPD_DL", "\"${project.findProperty('bagreUpdDl') ?: 'https://github.com/alissonlittig/bagrenation/releases/download/'}\""

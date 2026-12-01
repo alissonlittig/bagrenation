@@ -313,7 +313,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-// ---------- WebView2: microfone liberado sem pergunta (só esta página roda aqui) ----------
+// ---------- WebView2: microfone e câmera liberados sem a pergunta do WebView2 (só esta página roda aqui) ----------
 fn allow_mic(w: &tauri::WebviewWindow) {
     let _ = w.with_webview(|wv| unsafe {
         use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -325,7 +325,9 @@ fn allow_mic(w: &tauri::WebviewWindow) {
                 if let Some(args) = args {
                     let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
                     args.PermissionKind(&mut kind)?;
-                    if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+                    // S-2528: a câmera só é pedida no clique do botão; quem pergunta é a própria página (a 1ª vez), sem o
+                    // "Bloquear" do WebView2, que ficaria gravado sem ter onde desfazer dentro do app
+                    if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA {
                         args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
                     }
                 }
