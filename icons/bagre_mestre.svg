@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<defs>
+  <linearGradient id="gCorpo" x1="600" y1="280" x2="210" y2="650" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#1CFBF6"/>
+    <stop offset="0.45" stop-color="#12D2DC"/>
+    <stop offset="0.8" stop-color="#1580B4"/>
+    <stop offset="1" stop-color="#1A3C8E"/>
+  </linearGradient>
+  <linearGradient id="gCabeca" x1="660" y1="380" x2="600" y2="700" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#13B8D0" stop-opacity="0"/>
+    <stop offset="0.45" stop-color="#13B0CC" stop-opacity="0.55"/>
+    <stop offset="1" stop-color="#13408E" stop-opacity="1"/>
+  </linearGradient>
+  <linearGradient id="gPlaca" x1="620" y1="290" x2="820" y2="410" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#5FFBF7"/>
+    <stop offset="1" stop-color="#18D9D6"/>
+  </linearGradient>
+  <linearGradient id="gNadadeira" x1="520" y1="180" x2="360" y2="280" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#22E6EC"/>
+    <stop offset="0.55" stop-color="#1782B6"/>
+    <stop offset="1" stop-color="#1A4E9E"/>
+  </linearGradient>
+  <linearGradient id="gPeitoral" x1="360" y1="590" x2="170" y2="690" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#1494BE"/>
+    <stop offset="1" stop-color="#1C64AA"/>
+  </linearGradient>
+  <linearGradient id="gQueixo" x1="740" y1="650" x2="740" y2="716" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#1784BE"/>
+    <stop offset="1" stop-color="#173F92"/>
+  </linearGradient>
+  <linearGradient id="gLente" x1="548" y1="500" x2="890" y2="440" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#C47F10"/>
+    <stop offset="0.5" stop-color="#F2BC0A"/>
+    <stop offset="1" stop-color="#FFDC06"/>
+  </linearGradient>
+  <linearGradient id="gOuroV" x1="0" y1="640" x2="0" y2="860" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FBD943"/>
+    <stop offset="1" stop-color="#D8961A"/>
+  </linearGradient>
+  <linearGradient id="gBrilho" x1="150" y1="520" x2="548" y2="284" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#66F7F4" stop-opacity="0"/>
+    <stop offset="0.45" stop-color="#66F7F4" stop-opacity="0.6"/>
+    <stop offset="1" stop-color="#66F7F4" stop-opacity="0"/>
+  </linearGradient>
+  <clipPath id="cLente"><path d="M 560 433 L 880 433 Q 897 433 897 450 L 897 527 Q 897 543 881 543 L 828 543 L 808 521 L 735 521 L 715 543 L 560 543 Q 543 543 543 526 L 543 450 Q 543 433 560 433 Z"/></clipPath>
+</defs><rect width="1024" height="1024" fill="#000000"/><path d="M 684 704 C 680 764 640 816 572 830" fill="none" stroke="#000" stroke-width="30.0" stroke-linecap="round"/>
+<path d="M 730 708 C 730 748 716 780 688 798" fill="none" stroke="#000" stroke-width="30.0" stroke-linecap="round"/>
+<path d="M 800 704 C 808 730 806 758 790 778" fill="none" stroke="#000" stroke-width="30.0" stroke-linecap="round"/>
+<path d="M 838 690 C 862 744 852 806 800 852" fill="none" stroke="#000" stroke-width="30.0" stroke-linecap="round"/>
+<path d="M 684 704 C 680 764 640 816 572 830" fill="none" stroke="url(#gOuroV)" stroke-width="14.0" stroke-linecap="round"/>
+<path d="M 730 708 C 730 748 716 780 688 798" fill="none" stroke="url(#gOuroV)" stroke-width="14.0" stroke-linecap="round"/>
+<path d="M 800 704 C 808 730 806 758 790 778" fill="none" stroke="url(#gOuroV)" stroke-width="14.0" stroke-linecap="round"/>
+<path d="M 838 690 C 862 744 852 806 800 852" fill="none" stroke="url(#gOuroV)" stroke-width="14.0" stroke-linecap="round"/>
+<path d="M 340 170 C 424 170 498 200 536 256 C 476 262 418 270 362 278 C 362 240 356 204 340 170 Z" fill="url(#gNadadeira)"/>
+<path d="M 352 180 C 428 184 488 212 520 252" fill="none" stroke="#7AF6F6" stroke-width="8" stroke-linecap="round" opacity="0.85"/>
+<path d="M 124 690 C 92 560 150 420 262 344 C 352 286 470 272 560 282 C 680 294 790 350 836 418 L 874 548 C 884 566 892 584 892 602 C 900 616 906 632 908 650 C 904 641 898 634 888 630 C 852 618 740 618 662 630 C 628 636 606 655 592 676 C 578 684 562 690 546 694 C 510 690 476 680 452 668 C 430 668 414 664 404 660 C 392 640 380 622 368 604 C 352 596 338 588 328 584 L 238 572 Z" fill="url(#gCorpo)" stroke="#000" stroke-width="16" stroke-linejoin="round" paint-order="stroke"/>
+<path d="M 150 520 C 190 420 280 330 400 296 C 450 284 500 280 548 284" fill="none" stroke="url(#gBrilho)" stroke-width="8" stroke-linecap="round"/>
+<path d="M 470 368 C 400 420 372 520 392 600 C 404 636 426 656 452 668 C 476 680 510 690 546 694 C 562 690 578 684 592 676 C 606 655 628 636 662 630 C 740 618 852 618 888 630 C 898 634 904 641 908 650 C 906 632 900 616 892 602 C 892 584 884 566 874 548 L 836 418 C 800 370 740 340 680 330 C 600 330 520 340 470 368 Z" fill="url(#gCabeca)"/>
+<path d="M 606 290 C 700 306 790 352 836 424 L 728 424 C 700 370 660 326 606 290 Z" fill="url(#gPlaca)" opacity="0.9"/>
+<path d="M 584 272 C 646 312 694 360 728 424" fill="none" stroke="#000" stroke-width="16" stroke-linecap="round"/>
+<path d="M 128 652 C 168 540 262 466 384 452 C 274 486 196 556 128 652 Z" fill="#35E4EE" opacity="0.9"/>
+<path d="M 156 690 L 248 598 C 290 590 330 586 374 598 C 364 640 336 670 302 690 Z" fill="url(#gPeitoral)" stroke="#000" stroke-width="16" stroke-linejoin="round" paint-order="stroke"/>
+<path d="M 176 682 L 252 606 C 290 598 326 594 360 602" fill="none" stroke="#3FEAF0" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 176 682 L 294 682" fill="none" stroke="#3FEAF0" stroke-width="8" stroke-linecap="round"/>
+<path d="M 472 366 C 398 410 366 510 386 596 C 396 636 420 658 452 670 C 428 650 410 620 404 588 C 392 512 414 430 472 366 Z" fill="#000"/>
+<path d="M 452 392 C 410 446 398 520 410 586 C 416 618 432 642 452 656 C 466 666 504 682 542 688" fill="none" stroke="#3FEAF0" stroke-width="8" stroke-linecap="round"/>
+<path d="M 606 676 C 680 660 800 652 876 660 C 860 700 760 722 640 708 C 620 702 610 690 606 676 Z" fill="url(#gQueixo)" stroke="#000" stroke-width="16" stroke-linejoin="round" paint-order="stroke"/>
+<path d="M 626 672 C 700 660 800 656 862 662" fill="none" stroke="#2BB6E0" stroke-width="8" stroke-linecap="round" opacity="0.8"/>
+<path d="M 676 596 C 642 604 614 626 598 652 L 612 662 C 626 638 648 616 676 596 Z" fill="#000"/>
+<path d="M 356 732 C 376 750 404 766 436 774 C 486 786 548 742 592 676 C 606 655 628 636 662 630 C 740 618 852 618 888 630 C 898 634 904 641 908 650 C 920 680 948 740 884 786" fill="none" stroke="#000" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 356 732 C 376 750 404 766 436 774 C 486 786 548 742 592 676" fill="none" stroke="url(#gOuroV)" stroke-width="14" stroke-linecap="round"/>
+<path d="M 908 650 C 920 680 948 740 884 786" fill="none" stroke="url(#gOuroV)" stroke-width="14" stroke-linecap="round"/>
+<path d="M 592 676 C 606 655 628 636 662 630 C 740 618 852 618 888 630 C 898 634 904 641 908 650" fill="none" stroke="#5FF0EC" stroke-width="14" stroke-linecap="butt"/>
+<path d="M 550 413 L 888 413 Q 912 413 912 437 L 912 540 Q 912 564 888 564 L 822 564 L 802 541 L 742 541 L 722 564 L 550 564 Q 526 564 526 540 L 526 437 Q 526 413 550 413 Z M 488 432 L 548 432 L 548 546 L 488 546 Q 462 546 462 520 L 462 458 Q 462 432 488 432 Z" fill="#000" fill-rule="nonzero"/>
+<rect x="479" y="454" width="30" height="68" rx="15" fill="#20D6E6"/>
+<rect x="487" y="463" width="14" height="50" rx="7" fill="#1A5CA6"/>
+<path d="M 560 433 L 880 433 Q 897 433 897 450 L 897 527 Q 897 543 881 543 L 828 543 L 808 521 L 735 521 L 715 543 L 560 543 Q 543 543 543 526 L 543 450 Q 543 433 560 433 Z" fill="url(#gLente)"/>
+<g clip-path="url(#cLente)"><path d="M 672 433 L 760 433 L 652 543 L 598 543 Z" fill="#FFF3A0" opacity="0.32"/><path d="M 772 433 L 794 433 L 718 521 L 700 521 Z" fill="#FFF3A0" opacity="0.38"/></g>
+<path d="M 560 433 L 880 433 Q 897 433 897 450 L 897 527 Q 897 543 881 543 L 828 543 L 808 521 L 735 521 L 715 543 L 560 543 Q 543 543 543 526 L 543 450 Q 543 433 560 433 Z" fill="none" stroke="#FFE45A" stroke-width="8" stroke-linejoin="round" opacity="0.75"/></svg>

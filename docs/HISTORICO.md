@@ -35,5 +35,6 @@ Fonte: `git log` (tags `v1.0.0` a `v1.9.x` no repositório). Antes de 15/11/2026
 | 1.9.2 | 23/11/2026 | S-0069 | Android se atualiza sozinho; gaveta de canais pela esquerda no celular |
 | 1.9.3 | 28/11/2026 | S-0186 | Saiu o botão "Sem Discord" e os avisos de Discord (o grupo não usa mais o Discord); o seletor sempre oferece tela inteira, janela e guia |
 | 1.9.4 | 01/12/2026 | S-2528 | Webcam no canal de voz (botão e escolha da câmera): mosaico sem tela, faixa de quadros pequenos com tela; Android pede a permissão só no toque |
+| 1.9.5 | 02/12/2026 | S-2553 | Ícone novo (bagre de visor, desenho de um amigo redesenhado em vetor) no Windows (.ico, bandeja, instalador), Android (adaptativo, tema monocromático, barra de status, splash), site/PWA (favicon, ícones) e marca do app. Nada mais mudou. |
 
 Versões e datas conferidas pelos títulos dos commits; algumas versões intermediárias (1.2.1, 1.9.x de teste) não aparecem como commit próprio.

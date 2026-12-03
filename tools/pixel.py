@@ -1,6 +1,6 @@
 """Gera a pixel art do BAGRENATION a partir de desenhos em texto.
 
-Uso: python tools/pixel.py   (reescreve os blocos marcados em index.html e style.css, e o favicon.svg)
+Uso: python tools/pixel.py   (reescreve os blocos marcados em index.html e style.css; a marca vem de icons/marca.svg)
 Cada ícone é uma grade 16x16 ('#' = pixel aceso). O mascote usa uma letra por cor.
 """
 import pathlib
@@ -934,28 +934,13 @@ def mascot():
 
 
 def favicon(symbol=False):
-    head = """
-................
-................
-....KKKKKKKK....
-..KKBBBBBBBBKK..
-.KBBHHBBBBBBBBK.
-.KBBBBKKKKKKKBK.
-.KBBBKVVVVWWVKK.
-.KBBBKVVVVVVVKK.
-.KBBBBKKKKKKKBK.
-.KLLLLBBBBBBBBK.
-.KLLLLLLKKKKKKY.
-..KKKKKKLLLLLKY.
-.......KKKKKKY..
-.........Y..Y...
-........Y...Y...
-................"""
-    g = grid_of(head)
-    body = "".join(f'<path fill="{PAL[c]}" d="{runs(g, c)}"/>' for c in PAL if any(c in r for r in g))
-    if symbol:
-        return f'  <symbol id="mark" viewBox="0 0 16 16">{body}</symbol>'
-    return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges"><rect width="16" height="16" fill="#0a0614"/>{body}</svg>\n'
+    """Marca do app (S-2553, 1.9.5): o bagre de visor em vetor. O desenho mora em icons/marca.svg (gerado do mestre
+    icons/bagre_mestre.svg); aqui so vira o <symbol id="mark"> do sprite. O favicon.svg e arquivo proprio e nao e mais gerado."""
+    svg = (ROOT / "icons" / "marca.svg").read_text(encoding="utf-8")
+    corpo = re.sub(r"^<svg[^>]*>|</svg>\s*$", "", svg.strip()).strip()
+    corpo = re.sub(r">\s+<", "><", corpo)  # 1 linha no sprite
+    corpo = re.sub(r'id="([A-Za-z]+)"', r'id="mk-\1"', corpo).replace("url(#", "url(#mk-")
+    return f'  <symbol id="mark" viewBox="0 0 1024 1024"><g shape-rendering="geometricPrecision">{corpo}</g></symbol>'
 
 
 # Molduras em degrau (9-slice). Grade 8x8: canto cortado em 2 degraus, borda de 1 pixel.
@@ -1019,5 +1004,4 @@ if __name__ == "__main__":
         if f"<!-- {tag} -->" in html.read_text(encoding="utf-8"):
             splice(html, f"<!-- {tag} -->", f"<!-- /{tag} -->", mascot())
     splice(ROOT / "style.css", "/* PIXEL:MOLDURAS */", "/* /PIXEL:MOLDURAS */", frames_css())
-    (ROOT / "favicon.svg").write_text(favicon(), encoding="utf-8")
     print("ok: pixel art gerada")
