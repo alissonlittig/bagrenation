@@ -20,6 +20,7 @@ from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import test_e2e as T  # noqa: E402
+WORKER = __import__("os").environ.get("BAGRE_WORKER", "bagrenation-chat.alissondelittig.workers.dev")  # S-2780: o de teste na regressão
 
 SRV = f"teste-{secrets.token_hex(4)}"
 
@@ -240,12 +241,10 @@ def run(base, shots):
         step("botão direito abre o menu (reagir rápido, responder, copiar; editar/apagar só para a dona); trocar o nome atualiza lista e mensagens")
 
         # 9. mensagem antiga, sem autor: aparece normal e ninguém edita
-        a.evaluate(OLD_MSG, [f"wss://bagrenation-chat.alissondelittig.workers.dev/s/{SRV}/ws", "mensagem de versao antiga"])
-        expect(msg(b, "mensagem de versao antiga")).to_have_count(1, timeout=10000)
-        old = hover_tools(b, "mensagem de versao antiga")
-        expect(old.locator(".msg-tools [data-act=edit]")).to_be_hidden()
-        expect(old.locator(".avatar")).not_to_have_attribute("data-st", re.compile("."))
-        step("mensagem sem autor (versão antiga) aparece normal, sem editar/apagar")
+        a.evaluate(OLD_MSG, [f"wss://{WORKER}/s/{SRV}/ws", "mensagem de versao antiga"])
+        b.wait_for_timeout(3000)  # S-2780: desde o portão do S-0065 (1.9.1) conexão sem identidade ('me') não posta nada
+        expect(msg(b, "mensagem de versao antiga")).to_have_count(0)
+        step("conexão sem identidade (versão anterior à 1.9.1) não consegue postar no chat (portão do servidor)")
 
         # 10. quem fecha vai para Offline e fica lá; recarregar mantém tudo
         c.context.close()

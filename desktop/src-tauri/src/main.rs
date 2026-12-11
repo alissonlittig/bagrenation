@@ -370,16 +370,19 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![set_keys, fullscreen, tray_state, notify, autostart, quit_now, is_visible, idle_secs, sysaudio::sys_audio_start, sysaudio::sys_audio_stop, djaudio::dj_audio])
+        .invoke_handler(tauri::generate_handler![set_keys, fullscreen, tray_state, notify, autostart, quit_now, is_visible, idle_secs, sysaudio::sys_audio_start, sysaudio::sys_audio_stop, djaudio::dj_audio, djaudio::dj_bytes])
         .setup(|app| {
             build_tray(app)?;
             hook_thread(app.handle().clone());
             let w = app.get_webview_window("main").unwrap();
             allow_mic(&w);
+            // S-2868: a janela nasce sem foco ("focus": false no tauri.conf.json). Antes o WebView2 pedia o foco ao nascer
+            // (MoveFocus) e a janela ESCONDIDA virava a ativa: aberto com o Windows, o app engolia o teclado do jogo.
             if std::env::args().any(|a| a == "--minimized") {
                 VISIBLE.store(false, Relaxed); // aberto com o Windows: fica só na bandeja
             } else {
                 w.show()?;
+                let _ = w.set_focus(); // aberto pela pessoa: vem para a frente com o foco, como antes
             }
             tauri::async_runtime::spawn(check_update(app.handle().clone()));
             Ok(())

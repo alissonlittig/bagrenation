@@ -20,3 +20,13 @@ page = page.replace(/<link rel="manifest"[^>]*>\n?/, '');
 if (!page.includes('ws://127.0.0.1') || !page.includes('mobile.js')) throw new Error('montar: CSP ou script não encontrado no index.html');
 writeFileSync(html, page);
 console.log('www/ pronto');
+// S-2780: APK de TESTE (BAGRE_WORKER=<host do Worker de teste>): a cópia fala com o Worker de teste; sem a variável, nada muda.
+const test = process.env.BAGRE_WORKER;
+if (test) {
+  if (!/^[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(test)) throw new Error(`montar: BAGRE_WORKER inválido: ${test}`);
+  for (const f of ['index.html', 'app.js']) {
+    const u = new URL(f, www);
+    writeFileSync(u, readFileSync(u, 'utf8').replaceAll('bagrenation-chat.alissondelittig.workers.dev', test));
+  }
+  console.log(`montar: APK DE TESTE -> ${test}`);
+}

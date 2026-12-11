@@ -1,4 +1,5 @@
-/* Bagre DJ (S-1566): player oficial do YouTube (IFrame Player API) controlado pelo BAGRENATION por postMessage.
+/* Bagre DJ (S-1566): player oficial do YouTube (IFrame Player API). Desde o S-2777 (1.9.6) só lista os vídeos de uma playlist
+ * (op 'list'); tocar foi desligado porque o player do YouTube toca anúncio.
  * Só toca o vídeo embutido, do jeito que o YouTube permite: nada de baixar ou separar o áudio.
  * Ordens (do app/site):  { bp: 1, op: 'load', id, at, play } · 'play' · 'pause' · { op: 'seek', at } · { op: 'vol', v, m } · 'stop' · { op: 'list', list }
  * Avisos (para o app):   { bp: 1, ev: 'ready' } · { ev: 'tick', st, t, d, id, ts } (a cada 250 ms e a cada mudança) · { ev: 'error', code, id } · { ev: 'list', list, ids }
@@ -24,6 +25,7 @@
 
   function run(d) {
     if (!ready) { pending.push(d); return; }
+    if (d.op !== 'list') return; // S-2777: este player NÃO toca mais música (tocava anúncio). O Bagre DJ toca 1 vez no app de PC e manda o som pela call; versões antigas que ainda abrem este player ficam em silêncio até atualizar.
     if (d.op === 'load' && /^[A-Za-z0-9_-]{11}$/.test(d.id)) {
       const at = Math.max(0, Number(d.at) || 0);
       if (d.id === vid) { yt.seekTo(at, true); if (d.play) yt.playVideo(); else yt.pauseVideo(); }

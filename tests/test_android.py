@@ -196,6 +196,9 @@ def a_playing(app):
 
 
 def servir():
+    import os
+    if os.environ.get("BAGRE_SITE"):  # S-2782: site de teste já no ar (tests/site_teste.py), que fala com o Worker de teste
+        return os.environ["BAGRE_SITE"] + "index.html"
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
     class Q(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *a): pass
@@ -206,7 +209,9 @@ def servir():
 
 
 def main():
+    global SITE_ROOT
     base = servir()
+    SITE_ROOT = base.rsplit("/", 1)[0] + "/"
     erros = []
     adb("shell", "am", "force-stop", PKG)
     # S-0065: sem dados de antes. O app abre no servidor de verdade antes de ir ao de teste: com o nome "Droid" guardado
@@ -303,27 +308,30 @@ def main():
         foto("a03_chat_imagem")
         ok(f"chat com imagem: o Android mandou uma imagem ({via}) que chegou no site, recebeu a do site e mandou texto")
 
-        # 4. Bagre DJ pelo player oficial do site
+        # 4. Bagre DJ (S-2782, 1.9.6): toca 1 vez no app de PC (aqui simulado, como no test_s0065_dj) e o Android OUVE pela call;
+        #    nenhum player do YouTube no Android
+        import test_s0065_dj as D
+        D.TONE["url"] = f"{SITE_ROOT}__tom.wav"
+        pc = D.enter(br, f"{SITE_ROOT}?servidor={SRV}", "PC", True)
         site.fill("#chatInput", f"!p {BUNNY}")
         site.press("#chatInput", "Enter")
-        app.wait_for_function("() => { const d = BAGRENATION.dj(); return d.pid === 'aqz-KE-bpKQ' && d.st === 1 && d.at > 1; }", timeout=60000)
+        app.wait_for_function("() => { const d = BAGRENATION.dj(); const l = d.lv || {}; return d.id === 'aqz-KE-bpKQ' && l.role === 'ouvinte' && l.src > 0.003 && l.out > 0.003; }", timeout=60000)
         d = app.evaluate("() => BAGRENATION.dj()")
-        src = app.evaluate("() => (document.querySelector('#djFrame iframe') || {}).src || ''")
-        assert "alissonlittig.github.io/bagrenation/player.html" in src, f"player do DJ não é o do site: {src}"
-        assert not d["aud"], "no Android o DJ não usa o yt-dlp"
-        t0 = d["at"]; app.wait_for_timeout(3000)
-        t1 = app.evaluate("() => BAGRENATION.dj().at")
-        assert t1 > t0 + 2, f"DJ parado no Android ({t0} -> {t1})"
-        g = abs(app.evaluate("() => BAGRENATION.dj().at") - site.evaluate("() => BAGRENATION.dj().at"))
+        assert not d["aud"] and d["iframes"] == 0, f"o Android não pode tocar o DJ sozinho nem ter player do YouTube: {d}"
+        app.wait_for_timeout(3000)
+        lv2 = app.evaluate("() => BAGRENATION.dj().lv")
+        assert lv2["src"] > 0.003, f"o som do DJ parou de chegar no Android: {lv2}"
         if not app.evaluate("() => !!document.querySelector('#djCover')"):
-            raise AssertionError("capa do player sumiu")
+            raise AssertionError("capa do DJ sumiu")
         foto("a04_dj")
-        ok(f"Bagre DJ: '{d['title']}' tocando no Android pelo player.html do site (player oficial coberto), tempo andando {t0:.1f} -> {t1:.1f} s, diferença para o site {g:.2f} s")
+        ok(f"Bagre DJ: '{d['title']}' toca no app de PC e o Android ouve pela call (nível {lv2['src']:.3f}, saída {lv2['out']:.3f}), sem player do YouTube")
         site.fill("#chatInput", "!dc"); site.press("#chatInput", "Enter")
         app.wait_for_function("() => BAGRENATION.dj().q.length === 0", timeout=20000)
         nchat = app.evaluate("() => [...document.querySelectorAll('#chatLog .msg')].filter((li) => li.classList.contains('is-bot') || /Bagre DJ/.test(li.textContent) || /^[!/](p|dc)\\b/.test(li.querySelector('.msg-text')?.textContent || '')).length")
         assert nchat == 0, f"{nchat} mensagem(ns) do DJ ou de comando no chat do Android"
         ok("S-0059 DJ fora do chat: !p e !dc do site tocaram/pararam no Android sem nenhuma mensagem do DJ nem do comando no chat do Android")
+        pc.context.close()
+        assert not D.errors, D.errors
 
         # 4b. S-0059: tempo de chamada igual no Android e no site
         app.wait_for_function("() => { const e = document.querySelector('.chan[data-ch=\"voz\"] .chan-time'); return e && !e.hidden; }", timeout=15000)

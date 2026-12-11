@@ -32,12 +32,58 @@ def ok(cmd, seen):
     M.step(f"{cmd}: {seen}")
 
 
+PAGES = []
+MARKS = {}
+# S-2778: desde a 1.8.2 (S-0059) o Bagre DJ não escreve no chat de texto: avisos e respostas vão para o painel de música
+# (#djFeed). Aviso curto some em 6 s; por isso cada página guarda num log (window.__djfeed) o texto de tudo que entra no #djFeed.
+FEED_LOG = """(() => {
+  window.__djfeed = [];
+  const add = (n) => {
+    if (n.nodeType === 1 && n.tagName === 'LI' && n.classList.contains('dj-fi') && n.parentElement && n.parentElement.id === 'djFeed') window.__djfeed.push(n.textContent);
+  };
+  new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) add(n); }).observe(document, { childList: true, subtree: true });
+})();"""
+
+
+def enter(br, url, name, **kw):
+    pg = M.page(br, name, **kw)
+    pg.add_init_script(FEED_LOG)
+    pg.goto(url)
+    pg.fill("#homeName", name)
+    pg.click("#nameForm [type=submit]")
+    T.connected(pg)
+    PAGES.append(pg)
+    return pg
+
+
+def to_chat(pg):
+    """volta para o chat de texto (um cartão do painel de música leva quem pediu para a tela de voz)"""
+    if not pg.locator("#chatInput").is_visible():
+        if not pg.locator("#chanChat").is_visible():
+            pg.click("#chanBtn")
+        pg.click("#chanChat")
+    expect(pg.locator("#chatInput")).to_be_visible()
+
+
 def say(pg, text):
+    for q in PAGES:
+        MARKS[id(q)] = q.evaluate("() => window.__djfeed.length")
+    to_chat(pg)
     M.say(pg, text)
 
 
+def feed(pg, pat, timeout=15000):
+    """espera um aviso do DJ no painel de música (#djFeed) desta página, depois do último say()"""
+    try:
+        pg.wait_for_function("([re, n]) => window.__djfeed.slice(n).some((t) => new RegExp(re).test(t))", arg=[pat, MARKS.get(id(pg), 0)], timeout=timeout)
+    except Exception:
+        log = pg.evaluate("() => window.__djfeed.slice(-6)")
+        raise AssertionError(f"aviso {pat!r} não chegou no painel de música de {PAGES.index(pg) if pg in PAGES else '?'} (Ana=0, Bruno=1, Cris=2); últimos: {log}")
+
+
 def ephem(pg):
-    return pg.locator("#chatLog .msg.ephem").last
+    """o cartão aberto no painel de música (fila, letra, ajuda, Tocando agora do !np): 1 por vez"""
+    return pg.locator("#djFeed .dj-fi.has-djc").last
 
 
 def dj(pg):
@@ -80,9 +126,9 @@ def run(base, shots):
         tmp.close()
         wav = pathlib.Path(tempfile.gettempdir()) / "bagrenation_mic_falso.wav"
         br = p.chromium.launch(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", f"--use-file-for-fake-audio-capture={wav}", "--mute-audio"])
-        a = M.enter(br, url, "Ana")
-        b = M.enter(br, url, "Bruno")
-        c = M.enter(br, url, "Cris", viewport={"width": 390, "height": 844})
+        a = enter(br, url, "Ana", app=True)  # S-2777: a Ana é o app de PC (a fonte do DJ); Bruno e Cris ouvem pela call
+        b = enter(br, url, "Bruno")
+        c = enter(br, url, "Cris", viewport={"width": 390, "height": 844})
         for pg in (a, b, c):
             T.join_voice(pg)
         T.voice_ready(a, 2)
@@ -102,25 +148,26 @@ def run(base, shots):
         # !p <link> -> cartão Tocando agora nos 3
         say(a, f"!p {BUNNY}")
         for pg in A:
-            expect(pg.locator("#chatLog .djc-np.is-live")).to_contain_text("Big Buck Bunny", timeout=20000)
+            feed(pg, r"Tocando agora: Big Buck Bunny.*pedido por Ana", 20000)
             M.playing(pg, "aqz-KE-bpKQ")
-        expect(b.locator("#chatLog .djc-np.is-live .djc-kick")).to_contain_text("Tocando agora")
-        expect(b.locator("#chatLog .djc-np.is-live .djc-sub")).to_contain_text("pedido por Ana")
+        say(b, "!np")  # o cartão ao vivo (capa, barra, botões) abre no painel de música de quem pede
+        expect(b.locator("#djFeed .djc-np.is-live")).to_contain_text("Big Buck Bunny", timeout=20000)
+        expect(b.locator("#djFeed .djc-np.is-live .djc-kick")).to_contain_text("Tocando agora")
+        expect(b.locator("#djFeed .djc-np.is-live .djc-sub")).to_contain_text("pedido por Ana")
         expect(b.locator("#people li.is-bot")).to_contain_text("Bagre DJ")
         b.wait_for_timeout(2500)
         g, _ = M.synced(A, label="!p")
-        w = b.evaluate("() => parseFloat(document.querySelector('#chatLog .djc-np.is-live .djc-track i').style.width)")
+        w = b.evaluate("() => parseFloat(document.querySelector('#djFeed .djc-np.is-live .djc-track i').style.width)")
         assert w > 0, w
-        ok("!p / !play <link>", f"cartão Tocando agora (capa, quem pediu, barra {w:.1f}%) nos 3; tocam juntos (diferença {g:.2f} s); DJ no canal")
+        ok("!p / !play <link>", f"aviso “Tocando agora: ... (pedido por Ana)” no painel de música dos 3; !np abre o cartão (quem pediu, barra {w:.1f}%); tocam juntos (diferença {g:.2f} s); DJ no canal")
         T.shot(b, "djc_01_tocando_bruno") if T.SHOTS else None
         T.shot(c, "djc_02_tocando_cris_390") if T.SHOTS else None
 
         # !p 2ª -> cartão Na fila #1
         say(b, f"/play {ZOO}")
         for pg in A:
-            expect(pg.locator("#chatLog .djc-add").last).to_contain_text("Na fila · #1", timeout=20000)
-        expect(a.locator("#chatLog .djc-add").last).to_contain_text("Me at the zoo")
-        ok("/play com música tocando", "cartão Na fila · #1 com capa, duração e quando toca, nos 3 (o / funciona igual ao !)")
+            feed(pg, r"Na fila \(#1\): .*Me at the zoo.*pedido por Bruno", 20000)
+        ok("/play com música tocando", "aviso “Na fila (#1): Me at the zoo (pedido por Bruno)” no painel de música dos 3 (o / funciona igual ao !)")
 
         # !p <playlist do YouTube> + completa até 14 na fila
         say(a, f"!p {PLAYLIST}")
@@ -139,10 +186,10 @@ def run(base, shots):
         ephem(a).locator(".djc-nav button[aria-label='Próxima página']").click()
         expect(ephem(a).locator(".djc-pg")).to_have_text(f"página 2 de {(nup + 9) // 10}")
         expect(ephem(a).locator(".djc-ol li").first.locator("b")).to_have_text("11")
-        expect(b.locator("#chatLog .msg.ephem")).to_have_count(0)
+        expect(b.locator("#djFeed .djc-q")).to_have_count(0)
         say(a, "!queue 2")
         expect(ephem(a).locator(".djc-pg")).to_contain_text("página 2")
-        ok("!q / !queue [página]", f"playlist do YouTube ({n_pl} vídeos) + fila de {nup}: páginas de 10 com ◀ ▶ (página 2 começa no 11); só quem pediu vê")
+        ok("!q / !queue [página]", f"playlist do YouTube ({n_pl} vídeos) + fila de {nup}: páginas de 10 com ◀ ▶ (página 2 começa no 11) no painel de música; só quem pediu vê")
         T.shot(a, "djc_03_fila_ana") if T.SHOTS else None
 
         # !move 5 1
@@ -170,13 +217,13 @@ def run(base, shots):
         zoo_n = sum(1 for t in up(a) if "zoo" in t.lower())
         n_dup = len(up(a))
         say(c, "!removedupes")
-        expect(a.locator("#chatLog .msg.is-bot").last).to_contain_text("repetid", timeout=15000)
+        feed(a, "repetid")
         wait_all(A, "() => { const d = BAGRENATION.dj(); return d.q.slice(d.i + 1).filter((t) => /zoo/i.test(t)).length === 1; }")
         settle(A, quiet=2)
         ok("!removedupes / !rd", f"{zoo_n} cópias de Me at the zoo viraram 1 e as faixas com o mesmo vídeo do Big Buck Bunny saíram (fila {n_dup} -> {len(up(a))}) nos 3")
         before = sorted(up(a))
         say(b, "!shuffle")
-        expect(a.locator("#chatLog .msg.is-bot").last).to_contain_text("embaralhou", timeout=15000)
+        feed(a, "embaralhou")
         b.wait_for_timeout(800)
         assert sorted(up(c)) == before, (up(c), before)
         same_q(A)
@@ -206,17 +253,19 @@ def run(base, shots):
         ok("!seek <tempo> / !fwd / !rwd", f"1:30 -> +30 -> -10 -> 2m45s: a posição mudou nos 3 (players em {ps[0]:.0f} s, diferença {g:.2f} s)")
 
         # botão ⏯ do cartão (Bruno) pausa para os 3; /resume da Cris (que está no #chat, ainda no canal de voz)
-        b.locator("#chatLog .djc-np.is-live .djc-play").click()
+        say(b, "!np")  # o cartão ao vivo do Bruno (no painel de música dele)
+        expect(b.locator("#djFeed .djc-np.is-live")).to_contain_text("seek", timeout=10000)
+        b.locator("#djFeed .djc-np.is-live .djc-play").click()
         wait_all(A, "() => BAGRENATION.dj().paused === true")
-        expect(a.locator("#chatLog .djc-np.is-live")).to_have_class(__import__("re").compile("is-paused"))
+        expect(b.locator("#djFeed .djc-np.is-live")).to_have_class(__import__("re").compile("is-paused"))
         say(c, "/resume")
         wait_all(A, "() => BAGRENATION.dj().paused === false")
         say(a, "!pause")
         wait_all(A, "() => BAGRENATION.dj().paused === true")
         say(a, "!pause")
         wait_all(A, "() => BAGRENATION.dj().paused === false")
-        ok("botões do cartão + !pause / !resume", "⏯ do Bruno pausou os 3; /resume da Cris voltou; !pause de novo alterna")
-        b.locator("#chatLog .djc-np.is-live button[aria-label='Pular']").click()
+        ok("botões do cartão + !pause / !resume", "⏯ do cartão do Bruno (painel de música) pausou os 3; /resume da Cris voltou; !pause de novo alterna")
+        b.locator("#djFeed .djc-np.is-live button[aria-label='Pular']").click()
         wait_all(A, "() => BAGRENATION.dj().title !== 'Big Buck Bunny (seek)'")
         ok("botão ⏭ do cartão", "pulou para a próxima nos 3")
 
@@ -232,12 +281,12 @@ def run(base, shots):
         # !np (só quem pede), !vol (só da Ana)
         say(b, "!np")
         expect(ephem(b).locator(".djc-np")).to_be_visible()
-        expect(a.locator("#chatLog .msg.ephem .djc-np")).to_have_count(0)
+        expect(a.locator("#djFeed .djc-np")).to_have_count(0)
         ok("!np / !nowplaying", "cartão com barra e botões, só para quem pediu")
         say(a, "!vol 30")
         a.wait_for_function("() => BAGRENATION.dj().vol === 30")
         assert dj(b)["vol"] != 30, dj(b)
-        expect(ephem(a)).to_contain_text("30%")
+        feed(a, r"Seu volume do Bagre DJ: 30%")
         ok("!vol / !volume <0-100>", f"Ana em 30%, Bruno continua em {dj(b)['vol']}% (cada um o seu)")
 
         # !clear
@@ -256,7 +305,7 @@ def run(base, shots):
         wait_all(A, "() => BAGRENATION.dj().title === 'Big Buck Bunny'")
         a.wait_for_timeout(1700)
         say(a, "!ly")
-        expect(ephem(a)).to_contain_text("Não achei a letra", timeout=30000)
+        feed(a, "Não achei a letra", 30000)
         ok("!lyrics / !ly [nome]", "letra de Bohemian Rhapsody (LRCLIB, grátis); Big Buck Bunny tocando: diz que não achou")
 
         # !oi vira mensagem normal; !help
@@ -274,11 +323,11 @@ def run(base, shots):
         a.wait_for_function("() => /numb/i.test(BAGRENATION.dj().title || '')", timeout=30000)
         say(a, "!clear")
         a.wait_for_function("() => { const d = BAGRENATION.dj(); return d.q.length - d.i - 1 === 0; }")
-        b.wait_for_function("() => BAGRENATION.dj().st === 1", timeout=30000)
+        b.wait_for_function("() => { const d = BAGRENATION.dj(); return d.id && d.lv && d.lv.role === 'ouvinte' && d.lv.src > 0.003; }", timeout=30000)
         say(a, "!seek 3:04")
         a.wait_for_function("() => !/numb/i.test(BAGRENATION.dj().title || '') && BAGRENATION.dj().id", timeout=60000)
         auto_t = dj(a)["title"]
-        expect(b.locator("#chatLog .msg.is-bot").last).to_be_visible()
+        feed(b, "Tocando agora: ", 20000)
         say(a, "!ap off")
         wait_all(A, "() => BAGRENATION.dj().auto === false")
         ok("!autoplay / !ap [on|off]", f"fila acabou depois de Numb: entrou “{auto_t}” sozinha; !ap off desliga nos 3")
@@ -288,7 +337,7 @@ def run(base, shots):
         wait_all(A, "() => BAGRENATION.dj().id === null")
         expect(a.locator("#people li.is-bot")).to_have_count(0)
         say(b, "!join")
-        expect(a.locator("#chatLog .msg.is-bot").last).to_contain_text("Entrei em", timeout=15000)
+        feed(a, "Entrei em")
         expect(a.locator("#people li.is-bot")).to_have_count(1, timeout=15000)
         ok("!dc / !leave e !join / !summon", "!dc parou, limpou e tirou o DJ do canal nos 3; !join pôs o DJ no canal esperando pedido")
 
@@ -302,7 +351,7 @@ def run(base, shots):
         for pg in A:
             if pg.locator("#vconn").count():
                 pg.evaluate("() => { const x = document.querySelector('#vconnLeave'); if (x) x.click(); }")
-        expect(a.locator("#chatLog .msg.is-bot").last).to_contain_text("Saí de", timeout=120000)
+        feed(a, "Saí de", 120000)
         took = time.time() - t0
         ok("sair sozinho do canal vazio", f"todos saíram da voz: em {took:.0f} s o DJ disse “Saí de 🔊 ...” e limpou a fila (servidor de teste 45 s; o de verdade espera 3 min)")
         br.close()
@@ -316,9 +365,9 @@ if __name__ == "__main__":
     shots = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
     T.SHOTS = shots
     if len(sys.argv) > 1 and sys.argv[1].startswith("http"):
+        M.D.TONE["url"] = f"{sys.argv[1]}__tom.wav"  # S-2778: base externa (site_teste.py) também serve o tom do app de PC simulado
         run(sys.argv[1], shots)
     else:
-        h = functools.partial(type("Q", (http.server.SimpleHTTPRequestHandler,), {"log_message": lambda *a: None}), directory=str(T.ROOT))
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        run(f"http://127.0.0.1:{srv.server_address[1]}/", shots)
+        base = M.D.site_server()  # S-2777: serve também o tom do app de PC simulado
+        M.D.TONE["url"] = f"{base}__tom.wav"
+        run(base, shots)

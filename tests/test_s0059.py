@@ -75,7 +75,7 @@ def run(base, shots):
         tmp.close()
         wav = pathlib.Path(tempfile.gettempdir()) / "bagrenation_mic_falso.wav"
         br = p.chromium.launch(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", f"--use-file-for-fake-audio-capture={wav}", "--mute-audio"])
-        a = M.enter(br, url, "Ana")
+        a = M.enter(br, url, "Ana", app=True)  # S-2780 (1.9.6): o DJ toca 1 vez no app de PC (Ana) e vai pela call
         b = M.enter(br, url, "Bruno")
         c = M.enter(br, url, "Cris", viewport={"width": 390, "height": 844})
         A = (a, b, c)
@@ -195,9 +195,9 @@ if __name__ == "__main__":
     shots = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
     T.SHOTS = shots
     if len(sys.argv) > 1 and sys.argv[1].startswith("http"):
+        M.D.TONE["url"] = f"{sys.argv[1]}__tom.wav"  # S-2780: o tom do app de PC simulado vem da base (tests/site_teste.py serve)
         run(sys.argv[1], shots)
     else:
-        h = functools.partial(type("Q", (http.server.SimpleHTTPRequestHandler,), {"log_message": lambda *a: None}), directory=str(T.ROOT))
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        run(f"http://127.0.0.1:{srv.server_address[1]}/", shots)
+        base = M.D.site_server()  # S-2780: serve também o tom do app de PC simulado
+        M.D.TONE["url"] = f"{base}__tom.wav"
+        run(base, shots)

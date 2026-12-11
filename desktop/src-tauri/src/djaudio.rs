@@ -95,6 +95,78 @@ fn resolve(exe: &Path, id: &str) -> Result<String, String> {
     out.lines().find(|l| l.starts_with("https://")).map(str::to_owned).ok_or_else(|| "sem endereço de áudio".into())
 }
 
+// S-2777 (1.9.6): o DJ toca 1 vez e manda o som pela call. Para o som entrar no Web Audio a página precisa dos bytes
+// (o servidor do YouTube não manda CORS): o yt-dlp baixa o áudio inteiro (em pedaços, sem a trava de velocidade) e
+// devolve os bytes crus. Teto de 160 MB (mix de ~2 h); acima disso recusa.
+fn fetch(exe: &Path, id: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut child = Command::new(exe)
+        .args(["-f", "bestaudio[ext=webm]/bestaudio", "-o", "-", "--no-playlist", "--no-warnings", "--no-progress", "--quiet", "--no-part", "--"])
+        .arg(format!("https://www.youtube.com/watch?v={id}"))
+        .creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| e.to_string())?;
+    let mut out = child.stdout.take().ok_or("sem saída")?;
+    let mut err = child.stderr.take().ok_or("sem saída de erro")?;
+    let eh = std::thread::spawn(move || { let mut s = String::new(); let _ = err.read_to_string(&mut s); s });
+    let oh = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+        let mut buf = Vec::with_capacity(8 << 20);
+        let mut chunk = [0u8; 65536];
+        loop {
+            let n = out.read(&mut chunk).map_err(|e| e.to_string())?;
+            if n == 0 { return Ok(buf); }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > 160 << 20 { return Err("áudio grande demais (mais de 160 MB)".into()); }
+        }
+    });
+    let end = Instant::now() + Duration::from_secs(240);
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if Instant::now() > end || oh.is_finished() {
+            if oh.is_finished() && Instant::now() <= end { break; }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("demorou demais".into());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let bytes = oh.join().map_err(|_| "leitura parou".to_string())??;
+    let serr = eh.join().unwrap_or_default();
+    if !status.success() || bytes.len() < 1024 {
+        return Err(serr.lines().filter(|l| l.contains("ERROR")).last().unwrap_or(serr.trim()).chars().take(300).collect::<String>().if_empty("sem áudio"));
+    }
+    Ok(bytes)
+}
+
+trait IfEmpty { fn if_empty(self, d: &str) -> String; }
+impl IfEmpty for String { fn if_empty(self, d: &str) -> String { if self.trim().is_empty() { d.to_owned() } else { self } } }
+
+#[tauri::command]
+pub async fn dj_bytes(app: AppHandle, id: String) -> Result<tauri::ipc::Response, String> {
+    if id.len() != 11 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err("id inválido".into());
+    }
+    let root = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("yt-dlp");
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let exe = ensure(&root, false)?;
+        match fetch(&exe, &id) {
+            Ok(b) => Ok(b),
+            Err(e) if e.contains("Video unavailable") || e.contains("Private video") || e.contains("grande demais") => Err(e),
+            Err(e) => {
+                if UPDATED.swap(true, Relaxed) {
+                    return Err(e);
+                }
+                match ensure(&root, true) {
+                    Ok(new) => fetch(&new, &id),
+                    Err(_) => Err(e),
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 #[tauri::command]
 pub async fn dj_audio(app: AppHandle, id: String) -> Result<String, String> {
     if id.len() != 11 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {

@@ -52,6 +52,7 @@ const SP_MAX = 100;                     // faixas de uma playlist/álbum do Spot
 const SP_FIRST = 6;                     // achadas antes de responder (tocam logo); o resto entra aos poucos
 const SP_STEP = 20;                     // buscas por volta do alarme (plano grátis: 50 subpedidos por chamada; cada busca pode tentar 2 vezes)
 const SP_ERR = 'Não consegui ler esse link do Spotify agora. Tente de novo.';
+const ART_OK = /^https:\/\/(i\.scdn\.co\/image\/[A-Za-z0-9]{20,64}|is[0-9]{1,2}-ssl\.mzstatic\.com\/image\/thumb\/[A-Za-z0-9._\/-]{10,300}|cdn-images\.dzcdn\.net\/images\/cover\/[a-f0-9]{32}\/[0-9x-]{5,40}\.jpg)$/; // S-2777: capas aceitas (Spotify, Apple e Deezer)
 const BAD = ['fortnite', 'remix', 'rmx', 'cover', 'covers', 'nightcore', 'sped up', 'speed up', 'speed', 'slowed', 'reverb', 'karaoke', 'karaoke version', '8d', '8d audio',
   'live', 'ao vivo', 'en vivo', 'live at', 'instrumental', 'piano', 'lofi', 'lo fi', 'mashup', 'reaction', 'react', 'bass boosted', 'tiktok', 'acoustic', 'acustico',
   'cifra', 'aula', 'tutorial', 'como tocar', 'guitar', 'drum', 'bateria', 'parody', 'parodia', 'edit', 'extended', 'loop', '1 hour', '10 hours', 'mix', 'megamix', 'medley',
@@ -628,7 +629,10 @@ export class Server {
     if (!x || !YT_ID.test(x.id)) return null;
     const d = Number.isFinite(x.d) && x.d > 0 && x.d < 86400 ? Math.round(x.d) : 0;
     const k = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => 'abcdefghijklmnopqrstuvwxyz234567'[b & 31]).join('');
-    return { k, id: x.id, t: clean(x.t, 140) || 'Vídeo do YouTube', a: clean(x.a, 60), d, by: clean(by, 24) };
+    const it = { k, id: x.id, t: clean(x.t, 140) || 'Vídeo do YouTube', a: clean(x.a, 60), d, by: clean(by, 24) };
+    if (typeof x.c === 'string' && ART_OK.test(x.c)) it.c = x.c; // S-2777: capa do catálogo (Spotify/Apple), só desses 2 endereços
+    if (typeof x.sp === 'string' && /^[A-Za-z0-9]{22}$/.test(x.sp)) it.sp = x.sp;
+    return it;
   }
   djSay(vc, text, card) { // S-0059: o Bagre DJ não escreve mais no chat de texto; o aviso vai só para o painel de música (toast lá)
     this.broadcast({ t: 'djn', ch: typeof vc === 'string' ? vc : '', text: clean(text, 300), card: card || null, ts: Date.now() }, null, true);
@@ -681,7 +685,7 @@ export class Server {
         const pos = s.q.findIndex((x) => x.k === one.k) - s.i;
         let eta = cur.d ? Math.max(0, cur.d - Server.posOf(s, t)) : -1;
         for (const x of s.q.slice(s.i + 1, s.i + pos)) eta = eta < 0 || !x.d ? -1 : eta + x.d;
-        this.djSay(d.ch, `Na fila (#${pos}): ${one.t} (pedido por ${by})`, { k: 'add', id: one.id, t: one.t, a: one.a, d: one.d, by, n: pos, eta: eta >= 0 ? Math.round(eta) : null });
+        this.djSay(d.ch, `Na fila (#${pos}): ${one.t} (pedido por ${by})`, { k: 'add', id: one.id, t: one.t, a: one.a, d: one.d, c: one.c, sp: one.sp, by, n: pos, eta: eta >= 0 ? Math.round(eta) : null });
       } // tocando agora: o cartão 'Tocando agora' sai do mset
       ws.send(JSON.stringify({ t: 'musok', op: 'add', n: add.length, now: now1, title: one.t, note }));
     } else if (d.op === 'skip') { if (!cur) return no('Nada tocando agora.'); Server.advance(s, t, true); ended = !s.q[s.i]; if (tc) this.djSay(d.ch, `${by} pulou ${cur.t}.`); }
@@ -1038,9 +1042,26 @@ export class Server {
         const best = [...pts.entries()].sort((a, b) => b[1] - a[1])[0][0];
         const clean = cand.filter(({ x }) => !BAD.some((w) => Server.has(Server.norm(x.trackName), w) && !Server.has(qn, w)));
         const pick = (clean.find(({ x }) => Server.norm(Server.artist1(x.artistName)) === best) || clean[0] || cand[0]).x;
-        out = { t: pick.trackName, a: Server.artist1(pick.artistName), d: Math.round((pick.trackTimeMillis || 0) / 1000) };
+        const art = String(pick.artworkUrl100 || '').replace(/\/\d+x\d+bb\.(jpg|png)$/, '/600x600bb.$1');
+        out = { t: pick.trackName, a: Server.artist1(pick.artistName), n: String(pick.artistName || "").trim().slice(0, 60), d: Math.round((pick.trackTimeMillis || 0) / 1000), ...(ART_OK.test(art) ? { c: art } : {}) };
       }
     } catch (err) { console.warn('iTunes', String(err)); }
+    if (!out) { // S-2777: o iTunes recusa às vezes de dentro do Cloudflare: o catálogo do Deezer (grátis, sem chave) é a 2ª fonte
+      try {
+        const r = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=10`);
+        const res = r.ok ? ((await r.json()).data || []).filter((x) => x && x.title && x.artist && x.artist.name) : [];
+        if (r.ok) answered = true; else console.warn('Deezer', r.status);
+        const qt = qn.split(' ').filter(Boolean);
+        const cand = res.map((x, n) => ({ x, n })).filter(({ x }) => qt.length && qt.every((w) => Server.has(Server.norm(`${x.title} ${x.artist.name}`), w)));
+        if (cand.length) {
+          // S-2778: a ordem do Deezer muda com o país do Cloudflare (Evidências virava Arthur Hanlon): vale a mais ouvida (rank) entre as sem versão barrada
+          const ok = cand.filter(({ x }) => !BAD.some((w) => Server.has(Server.norm(x.title), w) && !Server.has(qn, w)));
+          const pick = [...(ok.length ? ok : cand)].sort((a, b) => (Number(b.x.rank) || 0) - (Number(a.x.rank) || 0))[0].x;
+          const art = String((pick.album && (pick.album.cover_xl || pick.album.cover_big)) || '');
+          out = { t: pick.title, a: Server.artist1(pick.artist.name), n: String(pick.artist.name || "").trim().slice(0, 60), d: Number(pick.duration) || 0, ...(ART_OK.test(art) ? { c: art } : {}) };
+        }
+      } catch (err) { console.warn('Deezer', String(err)); }
+    }
     if (!answered) return out; // iTunes recusou (de dentro do Cloudflare às vezes vem 403/429): não guarda; a próxima pergunta de novo
     // (o LRCLIB como 2ª fonte foi testado no S-0037 e devolveu artista errado: sem o iTunes vale a ordem do YouTube + as versões barradas)
     if (this.ytc.size > 200) this.ytc.clear();
@@ -1051,8 +1072,9 @@ export class Server {
     if (Server.parseYt(q)) return this.search(q);
     const m = await this.meta(q);
     if (!m) return Server.rank(await this.search(q), { t: q, a: '', d: 0 }, q);
-    const list = await this.search(`${m.a} - ${Server.base(m.t)}`);
-    return Server.rank(list, m, q);
+    const list = Server.rank(await this.search(`${m.a} - ${Server.base(m.t)}`), m, q);
+    if (list[0]) list[0] = { ...list[0], t: m.t, a: m.n || m.a, d: list[0].d || m.d, ...(m.c ? { c: m.c } : {}) }; // S-2777: nome, artista e capa do catálogo; o YouTube só dá o som
+    return list;
   }
   static async innertube(path, body, retry = 1) { // a API pública que a própria página do YouTube usa (sem chave)
     const r = await fetch(`https://www.youtube.com/youtubei/v1/${path}?prettyPrint=false`, {
@@ -1137,7 +1159,7 @@ export class Server {
     const found = await Promise.all(part.map((x) => {
       const a = Server.artist1(x.a);
       const q = a ? `${a} - ${Server.base(x.t)}` : Server.base(x.t); // E1: 'artista - título' e a versão original na frente
-      return this.search(q).then((l) => Server.rank(l, { t: x.t, a, d: x.d || 0 }, `${x.t} ${x.a}`)[0] || null, (err) => { console.warn('Spotify busca', q.slice(0, 60), String(err)); return null; });
+      return this.search(q).then((l) => { const v = Server.rank(l, { t: x.t, a, d: x.d || 0 }, `${x.t} ${x.a}`)[0]; return v ? { id: v.id, t: x.t, a: x.a, d: x.d || v.d, ...(x.sp ? { sp: x.sp } : {}), ...(x.c ? { c: x.c } : {}) } : null; }, (err) => { console.warn('Spotify busca', q.slice(0, 60), String(err)); return null; }); // S-2777: nome, artista, capa e ordem do Spotify
     }));
     return found.filter(Boolean);
   }
@@ -1152,8 +1174,12 @@ export class Server {
     if (!e) throw new Error('Spotify: página mudou');
     const one = (x) => String(x || '').replace(/\u00a0/g, ' ').trim();
     const sec = (ms) => (Number.isFinite(ms) && ms > 0 ? Math.round(ms / 1000) : 0);
-    const tracks = (sp.kind === 'track' ? [{ t: e.name || e.title, a: (e.artists || []).map((x) => x.name).join(', '), d: sec(e.duration && (e.duration.totalMilliseconds || e.duration)) }]
-      : (e.trackList || []).map((x) => ({ t: x.title, a: x.subtitle, d: sec(x.duration) }))).map((x) => ({ t: one(x.t), a: one(x.a), d: x.d })).filter((x) => x.t); // tocável ou não no Spotify: o som vem do YouTube
+    const spId = (u) => (/^spotify:track:([A-Za-z0-9]{22})$/.exec(String(u || '')) || [])[1] || '';
+    const scdn = (u) => { const h = /\/image\/([A-Za-z0-9]{20,64})$/.exec(String(u || '')); return h ? `https://i.scdn.co/image/${h[1]}` : ''; }; // spotifycdn -> i.scdn.co (mesma imagem)
+    const cover = sp.kind === 'album' ? (((e.coverArt || {}).sources || []).map((x) => x && x.url).find((u) => ART_OK.test(u || '')) || '') // álbum: a capa é a de todas as faixas
+      : sp.kind === 'track' ? (((e.visualIdentity || {}).image || []).filter((x) => x && x.maxWidth >= 200).map((x) => scdn(x.url)).find((u) => ART_OK.test(u)) || '') : ''; // S-2780: faixa = capa pelo servidor (o navegador não pode pedir ao Spotify: CORS)
+    const tracks = (sp.kind === 'track' ? [{ t: e.name || e.title, a: (e.artists || []).map((x) => x.name).join(', '), d: sec(e.duration && (e.duration.totalMilliseconds || e.duration)), sp: sp.id }]
+      : (e.trackList || []).map((x) => ({ t: x.title, a: x.subtitle, d: sec(x.duration), sp: spId(x.uri) }))).map((x) => ({ t: one(x.t), a: one(x.a), d: x.d, ...(x.sp ? { sp: x.sp } : {}), ...(cover ? { c: cover } : {}) })).filter((x) => x.t); // tocável ou não no Spotify: o som vem do YouTube
     const name = clean(e.name || e.title, 60);
     if (!tracks.length) return { err: 'Essa playlist do Spotify está vazia.' };
     if (sp.kind === 'track') {

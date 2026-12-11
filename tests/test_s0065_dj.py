@@ -1,8 +1,11 @@
 """S-0065: Bagre DJ para de verdade em todos os aparelhos. 3 clientes num servidor de teste (?servidor=teste-s65-...):
 Ana e Bruno como o app de PC (window.__TAURI__ simulado: a música toca num <audio>, como no app de verdade, com um tom
-local no lugar do áudio do YouTube) e Cris no site (390x844, player oficial do YouTube). Navegador sem som (--mute-audio).
+local no lugar do áudio do YouTube) e Cris no site (390x844). Navegador sem som (--mute-audio).
+S-2778 (1.9.6): o DJ toca 1 vez, no app de PC de menor id (a fonte), e manda o som pela call; quem não é a fonte OUVE
+pela call (nível medido no Web Audio dele, depois do volume do DJ). Nenhum player do YouTube em lugar nenhum.
 
-O que conta é o que cada aparelho está tocando de verdade: <audio> do app (não pausado, com endereço) e o player do site.
+O que conta é o que cada aparelho está tocando de verdade: o <audio> da fonte (não pausado, com endereço) e o som da
+call nos ouvintes.
 Passos: tocar nos 3 | pausar e voltar | pular | a fila acabou = para em todos | fila limpa (!clear) | sair da call (só
 quem saiu para) | entrar no meio (volta sincronizado) | 2 canais de voz ao mesmo tempo (cada um ouve o seu; !stop num não
 mexe no outro; trocar de canal troca a música) | tirar o DJ (!dc) = para em todos | !stop = para em todos.
@@ -28,6 +31,7 @@ import test_e2e as T  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRV = f"teste-s65-{secrets.token_hex(3)}"
+WORKER = __import__("os").environ.get("BAGRE_WORKER", "bagrenation-chat.alissondelittig.workers.dev")  # S-2778: o de teste na regressão
 BUNNY = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"  # 10 min, toca embutido
 ZOO = "https://youtu.be/jNQXAC9IVRw"                    # 19 s: a fila acaba sozinha
 steps, errors = [], []
@@ -38,11 +42,15 @@ FAKE_APP = """
   const ok = (v) => Promise.resolve(v);
   window.__auds = [];
   const A = window.Audio;
-  // o tom falso dura 3 min: sem duração, ele não muda a duração da música no servidor (a do YouTube vale, como no app de verdade)
+  // o tom falso dura 12 min (S-2782): sem duração, ele não muda a duração da música no servidor (a do YouTube vale, como no app de verdade)
   window.Audio = function (...a) { const x = new A(...a); Object.defineProperty(x, 'duration', { get: () => NaN }); window.__auds.push(x); return x; };
   window.Audio.prototype = A.prototype;
   window.__TAURI__ = {
-    core: { invoke: (cmd) => cmd === 'dj_audio' ? ok(window.__TONE + '?expire=' + (Math.floor(Date.now() / 1000) + 3600)) : cmd === 'is_visible' ? ok(true) : ok(null),
+    // S-2778: a 1.9.6 baixa o áudio inteiro (dj_bytes); o 'Me at the zoo' falso tem 19 s, como o vídeo (é o fim do áudio que acaba a música)
+    core: { invoke: (cmd, args) => cmd === 'dj_bytes' ? fetch(window.__TONE).then((r) => r.arrayBuffer()).then((buf) => {
+                        const sec = { jNQXAC9IVRw: 19 }[(args || {}).id]; if (!sec) return buf;
+                        const n = 44 + sec * 16000, c = buf.slice(0, n), v = new DataView(c); v.setUint32(4, n - 8, true); v.setUint32(40, n - 44, true); return c; })
+                      : cmd === 'dj_audio' ? Promise.reject('a 1.9.6 não usa mais o endereço direto') : cmd === 'is_visible' ? ok(true) : ok(null),
             Channel: class { constructor() { this.onmessage = null; } } },
     event: { listen: () => ok(() => {}) },
     opener: { openUrl: () => ok() },
@@ -52,12 +60,14 @@ FAKE_APP = """
 """
 
 SOUND = """() => {
-  if (window.__auds) {  // app de PC: o que sai é o <audio>
-    const a = window.__auds.filter((x) => !x.paused && x.src && !x.ended);
-    return { on: a.length > 0, n: a.length, t: a.length ? a[0].currentTime : null, mode: 'app' };
+  const d = BAGRENATION.dj(), v = d.lv || {};
+  const yt = document.querySelectorAll('iframe[src*="player.html"]:not(.dj-probe), iframe[src*="youtube.com"]').length;
+  if (v.role === 'anfitriao') {  // a fonte (app de PC): o que sai é o <audio> dela
+    const a = (window.__auds || []).filter((x) => !x.paused && x.src && !x.ended);
+    return { on: a.length > 0, n: a.length, t: a.length ? a[0].currentTime : null, mode: 'fonte', yt };
   }
-  const d = BAGRENATION.dj();  // site: o player oficial (iframe)
-  return { on: !!d.frame && d.st === 1 && Date.now() - 0 > 0, t: d.at, mode: 'site', st: d.st, frame: d.frame };
+  // quem ouve: o som do DJ chegando pela call (antes e depois do volume); o tempo é o ponto do canal
+  return { on: v.role === 'ouvinte' && v.src > 0.003 && v.out > 0.003, t: d.target, mode: 'ouvinte', src: v.src, out: v.out, yt };
 }"""
 
 
@@ -146,12 +156,14 @@ def join_chan(pg, ch):
 
 
 def tone_file():
-    """3 min de tom baixo (o navegador está sem som); servido na mesma origem do site (a CSP só aceita 'self')"""
-    f = pathlib.Path(tempfile.gettempdir()) / "s65_tom.wav"
+    """12 min de tom baixo (o navegador está sem som); servido na mesma origem do site (a CSP só aceita 'self').
+    S-2782: eram 3 min e o teste de conexão de 10 min via o DJ "sem som" a partir de 181 s (o tom acabava, não a call)."""
+    f = pathlib.Path(tempfile.gettempdir()) / "s65_tom_12min.wav"
     if not f.exists():
+        sec = b"".join(struct.pack("<h", int(3000 * math.sin(2 * math.pi * 330 * i / 8000))) for i in range(8000))  # 330 ciclos inteiros: 1 s que emenda sem estalo
         with wave.open(str(f), "wb") as w:
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
-            w.writeframes(b"".join(struct.pack("<h", int(3000 * math.sin(2 * math.pi * 330 * i / 8000))) for i in range(8000 * 180)))
+            w.writeframes(sec * 720)
     return f
 
 
@@ -180,14 +192,16 @@ def run(base, shots):
         bruno = enter(br, url, "Bruno", True)
         cris = enter(br, url, "Cris", False, viewport={"width": 390, "height": 844})
         todos = [("Ana", ana), ("Bruno", bruno), ("Cris", cris)]
-        assert dj(ana)["aud"] is False and ana.evaluate("() => document.documentElement.classList.contains('is-app')"), "Ana devia estar como o app de PC"
-        step(f"3 clientes no canal de voz de {SRV}: Ana e Bruno como o app de PC (<audio>), Cris no site 390x844 (player do YouTube)")
+        assert ana.evaluate("() => document.documentElement.classList.contains('is-app')"), "Ana devia estar como o app de PC"
+        step(f"3 clientes no canal de voz de {SRV}: Ana e Bruno como o app de PC, Cris no site 390x844")
 
         say(ana, f"!p {BUNNY}")
         for n, pg in todos:
             wait_sound(pg, True, f"{n} depois de !p")
-        assert dj(ana)["aud"] and dj(bruno)["aud"] and dj(cris)["frame"], "modos errados"
-        step("!p: tocando nos 3 (Ana e Bruno pelo <audio> do app, Cris pelo player do site)")
+        modes = {n: sound(pg)["mode"] for n, pg in todos}
+        assert sorted(modes.values()) == ["fonte", "ouvinte", "ouvinte"] and modes["Cris"] == "ouvinte", modes
+        assert all(sound(pg)["yt"] == 0 for _, pg in todos), "player do YouTube na página"
+        step(f"!p: 1 fonte e 2 ouvintes pela call, 0 player do YouTube ({modes})")
 
         say(bruno, "!pause")
         for n, pg in todos:
@@ -224,18 +238,21 @@ def run(base, shots):
             wait_sound(pg, True, f"{n} depois de !clear")
         step("fila limpa (!clear): as 2 da fila saem nos 3 e a atual continua tocando")
 
-        leave_voice(bruno)
-        wait_sound(bruno, False, "Bruno saiu da call", timeout=8)
-        wait_sound(ana, True, "Ana com o Bruno fora")
-        wait_sound(cris, True, "Cris com o Bruno fora")
-        step("sair da call: o Bruno (app de PC) para na hora; Ana e Cris seguem (na 1.9.0 o app de PC seguia tocando fora da call)")
+        fonte = next(n for n, pg in todos if sound(pg)["mode"] == "fonte")
+        sai = bruno if fonte == "Ana" else ana  # quem sai é o app de PC que só ouve; a fonte fica
+        fica = ana if sai is bruno else bruno
+        leave_voice(sai)
+        wait_sound(sai, False, "app de PC que saiu da call", timeout=8)
+        wait_sound(fica, True, "a fonte com o outro fora")
+        wait_sound(cris, True, "Cris com o outro fora")
+        step(f"sair da call: quem saiu ({'Bruno' if sai is bruno else 'Ana'}) para na hora; a fonte ({fonte}) e a Cris seguem")
 
-        T.join_voice(bruno)
-        wait_sound(bruno, True, "Bruno voltou no meio")
-        d = dj(bruno)
+        T.join_voice(sai)
+        wait_sound(sai, True, "voltou no meio")
+        d = dj(fica)
         gap = abs((d["at"] or 0) - (d["target"] or 0))
-        assert gap < 2.5, f"Bruno voltou fora do ponto: {d['at']} x {d['target']}"
-        step(f"entrar no meio: o Bruno volta e toca no ponto do canal (diferença {gap:.2f} s)")
+        assert gap < 2.5, f"a fonte está fora do ponto: {d['at']} x {d['target']}"
+        step(f"entrar no meio: quem saiu volta e ouve a fonte, que toca no ponto do canal (diferença {gap:.2f} s)")
 
         ch2 = ana.evaluate("""async (base) => { // canal de voz novo, por uma conexão à parte
           const key = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -245,7 +262,7 @@ def run(base, shots):
             ws.onopen = () => ws.send(JSON.stringify({ t: 'me', key, name: 'Criador', av: '', st: 'on' }));
             setTimeout(() => no('sem resposta'), 10000);
           });
-        }""", f"https://bagrenation-chat.alissondelittig.workers.dev/s/{SRV}")
+        }""", f"https://{WORKER}/s/{SRV}")
         bruno.wait_for_selector(f'.chan[data-ch="{ch2}"]', state="attached", timeout=15000)
         kv = dj(ana)["k"]
         join_chan(bruno, ch2)

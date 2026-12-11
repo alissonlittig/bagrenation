@@ -14,7 +14,7 @@ Uma interface só (site) empacotada em 3 formas: **site** (GitHub Pages), **app 
 | Caminho | Papel |
 |---|---|
 | `index.html`, `app.js`, `style.css`, `signal.js`, `pcm-worklet.js` | O site inteiro; a mesma cópia vai para os apps no build (não existe segunda cópia do código) |
-| `player.html`, `player.js` | Player oficial do YouTube controlado por `postMessage` (Bagre DJ no site) |
+| `player.html`, `player.js` | Antigo player do YouTube do DJ; desde a 1.9.6 não toca nada (versões antigas que o abrirem ficam em silêncio, sem anúncio) |
 | `server/worker.js` | Worker + classe `Server` (Durable Object): chat, mídia, membros, canais, música, portão de convite |
 | `desktop/` | App Windows. `copy-site.mjs` copia o site para `dist/` (ajusta a CSP); `src-tauri/src/main.rs` (tecla global, bandeja, atualização), `sysaudio.rs` (som do PC sem o próprio app), `djaudio.rs` (áudio do Bagre DJ com yt-dlp) |
 | `mobile/` | App Android. `montar.mjs` copia o site para `www/` e injeta `mobile.js`; `android/.../*.java`: `BagrePlugin`, `CallService`, `TelaServer` (tela do Android por WebSocket local), `Atualizador`, `AtualizaJob`, `AtualizaRecebe`, `MainActivity` |
@@ -27,7 +27,8 @@ Uma interface só (site) empacotada em 3 formas: **site** (GitHub Pages), **app 
 2. **Chat/estado:** o navegador abre um WebSocket em `/s/<servidor>/ws`. O Durable Object mantém tudo em SQLite: `msgs`, `media` + `chunks` (imagem/GIF/vídeo até 25 MB, em pedaços), `members`, `chans`, `music`, `spq` (fila do DJ), `musseen`, `kv`, `vcall`, `gate`. Rotas: `ws`, `rtc`, `up`, `del`, `adm`, `m/<id>`.
 3. **Sinalização WebRTC:** rota `/rtc` do mesmo Worker (`signal.js`), no lugar de serviço público.
 4. **Voz e tela:** ponto a ponto, criptografados, sem passar pelo servidor. Ping/atraso medidos com `getStats`.
-5. **Bagre DJ:** o estado (fila, posição, pausa) fica no Durable Object e todos tocam no mesmo ponto; cada aparelho toca a música localmente (site: player do YouTube por baixo da capa; app de PC: só áudio via `yt-dlp` baixado da release oficial no 1º uso, SHA-256 conferido). Busca de música sem chave (ou YouTube Data API se o Worker tiver o secret `YT_KEY`); letra pelo LRCLIB; playlists do Spotify viram faixas do YouTube.
+5. **Bagre DJ:** o estado (fila, posição, pausa) fica no Durable Object. Desde a 1.9.6 a música toca UMA vez: a fonte é o app de PC de menor id no canal de voz (anuncia `djh` no hello), que baixa o áudio inteiro com `yt-dlp` (comando `dj_bytes`, yt-dlp da release oficial, SHA-256 conferido), toca num `<audio>` com blob no Web Audio e manda a trilha a cada ouvinte numa RTCPeerConnection própria (mensagens `djx`, Opus estéreo 160 kb/s). Cada ouvinte toca por um ganho próprio (volume do DJ, mutar só o DJ, ensurdecer). Nenhum aparelho usa o player do YouTube (era ele que tocava anúncio); sem app de PC no canal aparece um aviso. Busca sem chave (ou YouTube Data API com o secret `YT_KEY`); nome, artista e capa vêm do catálogo (iTunes; Deezer quando o iTunes não responde; Spotify nos links); letra pelo LRCLIB; playlists do Spotify viram faixas do YouTube (o Spotify é só catálogo: o áudio dele tem DRM e os termos proíbem retransmitir).
+   Teste antes de publicar: Worker de teste `npx wrangler deploy --name bagrenation-chat-teste` + `python tests/site_teste.py` (site local apontando para ele); a produção só é publicada no fim, com a sala vazia.
 6. **App de PC:** `main.rs` registra comandos (`set_keys`, `tray_state`, `notify`, `autostart`, `fullscreen`, `idle_secs`, `sys_audio_start/stop`, `dj_audio`), gancho global de teclado/mouse que só observa a tecla, bandeja, abrir com o Windows.
 7. **App Android:** captura de tela via serviço em primeiro plano; a imagem chega à página por WebSocket local `127.0.0.1` com senha de uso único.
 

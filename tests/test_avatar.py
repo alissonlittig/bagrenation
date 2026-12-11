@@ -14,7 +14,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import test_e2e as T  # noqa: E402
 
 T.SRV = f"teste-av-{secrets.token_hex(3)}"
-WORKER = "https://bagrenation-chat.alissondelittig.workers.dev"
+WORKER = "https://" + __import__("os").environ.get("BAGRE_WORKER", "bagrenation-chat.alissondelittig.workers.dev")  # S-2780: o de teste na regressão
 tmp = pathlib.Path(tempfile.mkdtemp())
 
 

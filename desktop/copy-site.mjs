@@ -15,3 +15,13 @@ const page = readFileSync(html, 'utf8');
 const csp = page.replace("connect-src 'self'", "connect-src 'self' ipc: https://ipc.localhost").replace("media-src 'self'", "media-src 'self' https://*.googlevideo.com");
 if (!csp.includes('ipc.localhost') || !csp.includes('googlevideo')) throw new Error('copy-site: connect-src ou media-src não encontrado na CSP do index.html');
 writeFileSync(html, csp);
+// S-2780: app de TESTE (BAGRE_WORKER=<host do Worker de teste>): a cópia fala com o Worker de teste; sem a variável, nada muda.
+const test = process.env.BAGRE_WORKER;
+if (test) {
+  if (!/^[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(test)) throw new Error(`copy-site: BAGRE_WORKER inválido: ${test}`);
+  for (const f of ['index.html', 'app.js']) {
+    const u = new URL(f, dist);
+    writeFileSync(u, readFileSync(u, 'utf8').replaceAll('bagrenation-chat.alissondelittig.workers.dev', test));
+  }
+  console.log(`copy-site: APP DE TESTE -> ${test}`);
+}

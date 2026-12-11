@@ -16,6 +16,7 @@ from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import test_e2e as T  # noqa: E402
+WORKER = __import__("os").environ.get("BAGRE_WORKER", "bagrenation-chat.alissondelittig.workers.dev")  # S-2780: o de teste na regressão
 
 SRV = f"teste-sinal-{secrets.token_hex(3)}"
 
@@ -76,7 +77,7 @@ def run(base, shots, relay):
         a.click("#shareBtn")
         br.close()
     assert not blocked, f"pediu PeerJS: {blocked}"
-    bad = [u for u in sockets if "bagrenation-chat.alissondelittig.workers.dev" not in u]
+    bad = [u for u in sockets if WORKER not in u]
     assert not bad, f"WebSocket fora do Worker: {bad}"
     print(f"WebSockets: {len(sockets)} (todos do Worker, rotas {sorted({u.split('/')[-1] for u in sockets})}); pedidos ao PeerJS: 0")
     err = [e for e in T.errors if "peerjs" not in e.lower()]

@@ -189,7 +189,14 @@ def main():
             b.wait_for_selector(".tile video", timeout=30000)
             if b.locator(".unblock").is_visible():
                 b.click(".unblock")
-            time.sleep(3)
+            # S-2868: o som da tela chega ao Martins de 0,7 s a ~6 s depois do quadro (medido: o app já manda desde 0,7 s;
+            # a partida é do lado de quem recebe). Antes media em 3 s fixos e reprovava a partida lenta como "som não chegou".
+            # Agora espera o som do PC chegar (até 15 s), anota o tempo e só então mede o vazamento.
+            t_tile = time.time()
+            while time.time() - t_tile < 15 and b.evaluate(SPECTRUM, [PC, VOZ, NAV])[0] <= -75:
+                pass
+            print(f"   som do PC chegou ao Martins {time.time() - t_tile:.1f} s depois do quadro", flush=True)
+            time.sleep(1)
             pc, voz, nav = b.evaluate(SPECTRUM, [PC, VOZ, NAV])
             b.click("#micBtn")  # Martins muda: o que sobrar em 4100 Hz é do ambiente, não da voz dele
             time.sleep(1.5)

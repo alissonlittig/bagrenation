@@ -112,12 +112,13 @@ def main():
             E.wait(a, "(() => { const d = BAGRENATION.dj(); return d.st === 1 && d.at > 2; })()", 60000, 500)
             a.evaluate("() => BAGRENATION.musSend('seek', { pos: 95 })")  # trecho com música e efeitos fortes
             E.wait(a, "(() => { const d = BAGRENATION.dj(); return d.st === 1 && d.at > 96; })()", 30000, 500)
-            E.wait(b, "(() => { const d = BAGRENATION.dj(); return d.st === 1 && d.at > 96; })()", 30000, 500)
+            # S-2782: desde a 1.9.6 o site não toca o DJ: ouve o som do app pela call (lv.role ouvinte); a posição é a da fila (target)
+            E.wait(b, "(() => { const d = BAGRENATION.dj(); const l = d.lv || {}; return l.role === 'ouvinte' && l.src > 0.003 && (d.at ?? d.target) > 96; })()", 30000, 500)
             t0 = a.evaluate("() => BAGRENATION.dj().at")
             time.sleep(2)
             t1 = a.evaluate("() => BAGRENATION.dj().at")
             assert t1 - t0 > 1.5, f"o player do app não anda ({t0} -> {t1})"
-            dif = abs(a.evaluate("() => { const d = BAGRENATION.dj(); return d.at + (Date.now() - d.now) / 1000; }") - b.evaluate("() => { const d = BAGRENATION.dj(); return d.at + (Date.now() - d.now) / 1000; }"))
+            dif = abs(a.evaluate("() => { const d = BAGRENATION.dj(); return d.at + (Date.now() - d.now) / 1000; }") - b.evaluate("() => { const d = BAGRENATION.dj(); return (d.at ?? d.target) + (d.at == null ? 0 : (Date.now() - d.now) / 1000); }"))
             b.click("#micBtn")  # Martins mudo: o som que o app toca agora é só a música
             time.sleep(1.5)
             tree = {pid} | {c.pid for c in psutil.Process(pid).children(recursive=True)}
@@ -175,9 +176,9 @@ def main():
             if not c.locator("#chanVoice").is_visible():  # celular: os canais ficam na gaveta
                 c.click("#chanBtn")
             c.click("#chanVoice")
-            E.wait(c, "(() => { const d = BAGRENATION.dj(); return d.id && d.pid === d.id && d.st === 1; })()", 45000, 300)
+            E.wait(c, "(() => { const d = BAGRENATION.dj(); const l = d.lv || {}; return !!d.id && l.role === 'ouvinte' && l.src > 0.003 && l.out > 0.003; })()", 45000, 300)  # S-2782: Cris ouve pela call
             time.sleep(3)
-            pos = lambda pg: pg.evaluate("() => { const d = BAGRENATION.dj(); return d.at + (Date.now() - d.now) / 1000; }")
+            pos = lambda pg: pg.evaluate("() => { const d = BAGRENATION.dj(); return d.at != null ? d.at + (Date.now() - d.now) / 1000 : d.target; }")
             ps = [pos(x) for x in (a, b, c)]
             print(f"   Cris (site, celular) entra no meio em {ps[2]:.1f} s; Felipe(app) {ps[0]:.1f} · Martins {ps[1]:.1f} · Cris {ps[2]:.1f} (diferença {max(ps) - min(ps):.2f} s)", flush=True)
             assert max(ps) - min(ps) < 2 and ps[2] > 20, ps
@@ -187,22 +188,34 @@ def main():
             E.wait(a, "BAGRENATION.dj().q.length >= 3", 30000, 300)
             say(b, "/play https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")
             E.wait(a, "BAGRENATION.dj().q.length >= 13", 45000, 500)
-            q = a.evaluate("() => BAGRENATION.dj().q")
-            assert q == b.evaluate("() => BAGRENATION.dj().q") == c.evaluate("() => BAGRENATION.dj().q")
+            # S-2868: a playlist entra em lotes ("as outras entram em instantes"): compara quando a fila parar de crescer
+            # (antes lia os 3 no meio da chegada do lote e acusava fila diferente)
+            t_q, q, qs = time.time(), None, None
+            while time.time() - t_q < 30:
+                qs = [x.evaluate("() => BAGRENATION.dj().q") for x in (a, b, c)]
+                if qs[0] == qs[1] == qs[2] and qs[0] == q:
+                    break
+                q = qs[0]
+                time.sleep(1)
+            assert qs[0] == qs[1] == qs[2], [len(x) for x in qs]
+            q = qs[0]
             print(f"   fila igual para os 3 depois de link do YouTube, faixa e playlist do Spotify: {len(q)} itens ({q[1]} · {q[2]} · ...)", flush=True)
             a.evaluate("() => BAGRENATION.musSend('skip')")
             t_skip = time.time()
-            for pg in (a, b, c):
-                E.wait(pg, "(() => { const d = BAGRENATION.dj(); return d.id === 'jNQXAC9IVRw' && d.pid === d.id && d.st === 1; })()", 60000, 200)
+            E.wait(a, "(() => { const d = BAGRENATION.dj(); return d.id === 'jNQXAC9IVRw' && d.pid === d.id && d.st === 1; })()", 60000, 200)
+            for pg in (b, c):  # S-2782: sites ouvem pela call
+                E.wait(pg, "(() => { const d = BAGRENATION.dj(); const l = d.lv || {}; return d.id === 'jNQXAC9IVRw' && l.role === 'ouvinte' && l.src > 0.003; })()", 60000, 200)
             print(f"   pular: os 3 tocam o link do YouTube (app em áudio {a.evaluate('() => BAGRENATION.dj().aud')}, som do app {a.evaluate('() => BAGRENATION.dj().soundMs')} ms; 3 juntos {time.time() - t_skip:.1f} s depois)", flush=True)
             E.wait(a, "BAGRENATION.dj().id !== 'jNQXAC9IVRw'", 40000, 500)  # 19 s: acaba sozinho e vai para o Spotify
-            for pg in (a, b, c):
-                E.wait(pg, "(() => { const d = BAGRENATION.dj(); return d.id && d.pid === d.id && d.st === 1; })()", 60000, 300)
+            E.wait(a, "(() => { const d = BAGRENATION.dj(); return d.id && d.pid === d.id && d.st === 1; })()", 60000, 300)
+            for pg in (b, c):
+                E.wait(pg, "(() => { const d = BAGRENATION.dj(); const l = d.lv || {}; return !!d.id && l.role === 'ouvinte' && l.src > 0.003 && l.out > 0.003; })()", 60000, 300)
             d = a.evaluate("() => BAGRENATION.dj()")
             print(f"   fim do vídeo: a fila anda para a faixa do Spotify ({d['title']}), app em áudio {d['aud']}, som do app {d['soundMs']} ms (já buscado antes)", flush=True)
             c.evaluate("() => BAGRENATION.musSend('pause')")
-            for pg in (a, b, c):
-                E.wait(pg, "(() => { const d = BAGRENATION.dj(); return d.paused && d.st === 2; })()", 15000, 300)
+            E.wait(a, "(() => { const d = BAGRENATION.dj(); return d.paused && d.st === 2; })()", 15000, 300)
+            for pg in (b, c):
+                E.wait(pg, "BAGRENATION.dj().paused === true", 15000, 300)
             print("   Cris pausa: para nos 3 (app incluído)", flush=True)
             if E.SHOTS:
                 c.evaluate("() => BAGRENATION.musSend('resume')")

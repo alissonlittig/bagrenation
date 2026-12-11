@@ -84,6 +84,8 @@ def fg_title():
 
 
 def serve():
+    if os.environ.get("BAGRE_SITE"):  # S-2780: site de teste já no ar (tests/site_teste.py), que fala com o Worker de teste como o app de teste
+        return os.environ["BAGRE_SITE"]
     h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(ROOT))
     http.server.SimpleHTTPRequestHandler.log_message = lambda *a: None
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
@@ -156,6 +158,9 @@ def main():
             connected(b)
             for pg in (a, b):
                 expect(pg.locator("#peopleCount")).to_have_text("2", timeout=45000)
+            # S-2782: o aviso sai para quem ENTRA no canal com a malha j� ligada (o 1� "oi" de quem chega j� na call � tratado
+            # como quem j� estava l�). Espera o app ver o Site pela malha (item da lista com id de par, n�o 'u-<uid>') antes do clique.
+            wait(a, "[...document.querySelectorAll('#online li')].some((li) => li.textContent.includes('Site') && !String(li.dataset.id).startsWith('u-'))", 30000)
             b.click("#chanVoice")
             wait(a, "window.__calls.some(([c, x]) => c === 'notify' && x.body.includes('Site entrou no canal de voz'))")
             step("site abriu no mesmo servidor e entrou no canal; app avisou 'Site entrou no canal de voz' com a janela escondida")

@@ -1341,6 +1341,12 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 18px; border: 0; bo
 .msg-prev:hover { color: var(--text); }
 
 .dj-side .dj-queue { min-height: 88px; }
+/* S-2778: com a lista de resultados aberta, a fila cede o espaço (no painel baixo, até 1080 px, os resultados ficavam com 0 px e a dica da fila cobria o botão Adicionar) */
+.dj-side:has(> .dj-res-wrap:not([hidden])) .dj-queue { min-height: 0; flex: 0 1 auto; }
+.dj-side > .dj-res-wrap:not([hidden]) { flex: 1 1 auto; min-height: 84px; }
+/* S-2778: cartão aberto no painel de música (fila, letra, ajuda, !np): o lado rola em vez de espremer o cartão por baixo do campo de busca */
+.dj-side:has(.dj-fi.has-djc) { overflow-y: auto; }
+.dj-side:has(.dj-fi.has-djc) > .dj-feed { flex: none; }
 .dj-feed { flex: 0 1 auto; }
 
 /* S-0065: servidor fechado (tela de entrar com convite) e Membros do dono */

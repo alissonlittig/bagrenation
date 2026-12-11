@@ -8,6 +8,8 @@ toca embutido é pulado sozinho com aviso no chat; volume e mudo da música são
 cala a música; fim da fila tira o DJ da lista; playlist por link entra inteira na fila; voz e chat seguem funcionando. Navegadores com --mute-audio (sem som).
 S-1580: nome no painel + Enter toca na hora (sem escolher em lista), /play <nome>, links do Spotify (faixa e playlist)
 viram a mesma música do YouTube; só a capa aparece (o player fica coberto).
+S-2777 (1.9.6): o DJ toca 1 vez no app de PC e manda o som pela call. A Ana é o app de PC simulado (fonte, toca um
+tom local no lugar do YouTube); Bruno e Cris (site) só OUVEM pela call: "tocando" neles = o som do DJ chegando.
 Usa um servidor de teste (?servidor=teste-dj-...), então não aparece no BAGRENATION de verdade.
 Uso:  python tests/test_musica.py [url_base] [pasta_prints]
 """
@@ -24,6 +26,8 @@ from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import test_e2e as T  # noqa: E402
+import test_s0065_dj as D  # noqa: E402
+import test_s2777_dj_call as C  # noqa: E402
 
 SRV = f"teste-dj-{secrets.token_hex(3)}"
 BUNNY = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"  # Big Buck Bunny (Blender, CC-BY), 10 min, toca embutido
@@ -38,10 +42,26 @@ def step(t):
     print(f"ok {len(steps):2d}: {t}", flush=True)
 
 
-def page(br, name, viewport=None):
+# S-0059: o DJ não fala no chat; avisos e respostas vão para o painel de música (#djFeed) e os curtos somem em 6 s.
+# Este observador guarda o texto de todo li.dj-fi que entra, para o teste não correr contra o sumiço.
+FEED_JS = """
+window.__djfeed = [];
+document.addEventListener('DOMContentLoaded', () => {
+  const box = document.getElementById('djFeed');
+  if (!box) return;
+  new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1 && n.matches && n.matches('li.dj-fi')) window.__djfeed.push(n.textContent); }).observe(box, { childList: true });
+});
+"""
+
+
+def page(br, name, viewport=None, app=False):
     ctx = br.new_context(viewport=viewport or {"width": 1366, "height": 768}, is_mobile=bool(viewport), has_touch=bool(viewport))
     pg = ctx.new_page()
     pg.add_init_script(T.FAKE_SCREEN)
+    pg.add_init_script(FEED_JS)
+    if app:  # S-2777: app de PC simulado = a fonte do DJ
+        pg.add_init_script(f"window.__TONE = {D.TONE['url']!r};")
+        pg.add_init_script(C.FAKE_APP)
     def con(m):  # erros do próprio YouTube (iframe dele, anúncios do Google) não são do BAGRENATION
         u = (m.location or {}).get("url", "")
         if m.type == "error" and not any(x in u for x in ("youtube", "ytimg", "google", "doubleclick", "gstatic", "googlevideo")):
@@ -66,14 +86,19 @@ def dj(pg):
 
 
 def pos(pg):
-    """Posição do player deste navegador agora (relógio do PC, igual para todos os navegadores do teste)."""
+    """Posição do player deste navegador agora (só a fonte tem player; quem ouve recebe o som dela). Sem player = o ponto do canal."""
     d = dj(pg)
-    assert d["at"] is not None, d
-    return d["at"] + (time.time() * 1000 - d["now"]) / 1000, d
+    at = d["at"] if d["at"] is not None else d["target"]
+    assert at is not None, d
+    return at + (time.time() * 1000 - d["now"]) / 1000, d
 
 
 def playing(pg, vid, timeout=45000):
-    pg.wait_for_function("id => { const d = BAGRENATION.dj(); return d.pid === id && d.st === 1 && d.at > 0.3; }", arg=vid, timeout=timeout)
+    try:
+        pg.wait_for_function("id => { const d = BAGRENATION.dj(); return d.id === id && ((d.pid === id && d.st === 1 && d.at > 0.3) || (d.lv && d.lv.role === 'ouvinte' && d.lv.src > 0.003)); }", arg=vid, timeout=timeout)
+    except Exception:
+        print("DEBUG playing:", pg.evaluate("() => JSON.stringify(BAGRENATION.dj())"), flush=True)
+        raise
 
 
 def synced(pages, limit=2.0, label=""):
@@ -89,9 +114,16 @@ def say(pg, text):
 
 
 def last_dj(pg, text, timeout=20000):
-    # S-0037: o DJ fala e logo depois põe o cartão "Tocando agora" da próxima (como os bots do Discord): vale a mensagem
-    # mais nova do DJ que tem o texto, não só a última
-    expect(pg.locator("#chatLog .msg.is-bot", has_text=text).last).to_be_visible(timeout=timeout)
+    # S-0059: vale qualquer aviso/cartão do DJ já recebido no painel de música (#djFeed) que tenha o texto
+    pg.wait_for_function("t => (window.__djfeed || []).some((x) => x.includes(t))", arg=text, timeout=timeout)
+
+
+def feed_n(pg):
+    return pg.evaluate("() => window.__djfeed.length")
+
+
+def feed_has(pg, text):
+    return pg.evaluate("t => window.__djfeed.some((x) => x.includes(t))", text)
 
 
 def run(base, shots):
@@ -101,7 +133,7 @@ def run(base, shots):
         tmp.close()
         wav = pathlib.Path(tempfile.gettempdir()) / "bagrenation_mic_falso.wav"
         br = p.chromium.launch(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", f"--use-file-for-fake-audio-capture={wav}", "--mute-audio"])
-        a = enter(br, url, "Ana")
+        a = enter(br, url, "Ana", app=True)
         b = enter(br, url, "Bruno")
         T.join_voice(a)
         T.join_voice(b)
@@ -117,12 +149,13 @@ def run(base, shots):
         expect(b.locator("#djTitle")).to_contain_text("Big Buck Bunny")
         expect(b.locator("#people li.is-bot")).to_contain_text("Bagre DJ")
         expect(b.locator("#voiceGrid .vcard.is-bot")).to_have_count(1)
-        top = b.evaluate("() => { const r = document.querySelector('#djFrame').getBoundingClientRect(); const e = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return e && e.id; }")
-        assert top == "djCover", f"o vídeo aparece na tela (no meio do player está {top})"
+        expect(b.locator("#djCover")).to_be_visible()
+        for pg in (a, b):  # S-2777: nenhum player do YouTube (era ele que tocava anúncio)
+            assert pg.evaluate("() => document.querySelectorAll('iframe[src*=\"player.html\"]:not(.dj-probe), iframe[src*=\"youtube.com\"]').length") == 0
         a.wait_for_timeout(2500)
         g, _ = synced([a, b], label="Ana x Bruno")
         T.shot(b, "dj_01_tocando_bruno") if T.SHOTS else None
-        step(f"/play no chat: DJ responde no chat, aparece no canal com BOT, Ana e Bruno tocam juntos (diferença {g:.2f} s)")
+        step(f"/play no chat: DJ responde no painel de música, aparece no canal com BOT, Ana e Bruno tocam juntos (diferença {g:.2f} s)")
 
         # 2. Cris (celular) entra no meio
         a.wait_for_timeout(4000)
@@ -132,22 +165,23 @@ def run(base, shots):
         c.wait_for_timeout(2500)
         g, ps = synced([a, b, c], label="Cris entrou no meio")
         assert ps[2] > 8, f"Cris começou do zero ({ps[2]:.1f} s)"
-        step(f"Cris (celular) entra no meio e cai em {ps[2]:.1f} s, igual aos outros (diferença {g:.2f} s)")
+        assert dj(c)["lv"]["role"] == "ouvinte" and dj(c)["aud"] is False, dj(c)
+        step(f"Cris (celular) entra no meio e ouve pela call o ponto do canal ({ps[2]:.1f} s), igual aos outros (diferença {g:.2f} s)")
 
         # 3. desvio forçado volta sozinho
-        fx = dj(c)["fixes"]
-        c.evaluate("() => { const f = document.querySelector('#djFrame iframe'); const s = BAGRENATION.dj(); f.contentWindow.postMessage({ bp: 1, op: 'seek', at: s.at + 12 }, new URL(f.src).origin); }")
-        c.wait_for_function("() => { const d = BAGRENATION.dj(); return d.st === 1 && d.at - d.target > 8; }", timeout=10000)
-        off = dj(c)["at"] - dj(c)["target"]
-        c.wait_for_function("fx => BAGRENATION.dj().fixes > fx", arg=fx, timeout=10000)
-        c.wait_for_timeout(3000)
+        fx = dj(a)["fixes"]
+        a.evaluate("() => { const x = (window.__auds || []).find((e) => !e.paused && e.src); x.currentTime += 12; }")
+        a.wait_for_function("() => { const d = BAGRENATION.dj(); return d.st === 1 && d.at - d.target > 8; }", timeout=10000)
+        off = dj(a)["at"] - dj(a)["target"]
+        a.wait_for_function("fx => BAGRENATION.dj().fixes > fx", arg=fx, timeout=10000)
+        a.wait_for_timeout(3000)
         g, _ = synced([a, b, c], label="depois do desvio")
-        step(f"desvio forçado de {off:.0f} s no player da Cris corrige sozinho (diferença agora {g:.2f} s)")
+        step(f"desvio forçado de {off:.0f} s no player da fonte (Ana) corrige sozinho (diferença agora {g:.2f} s)")
 
         # 4. pausa e volta pelo botão (Bruno) valem para todos
         b.click("#djPlay")
         for pg in (a, b, c):
-            pg.wait_for_function("() => { const d = BAGRENATION.dj(); return d.paused && d.st === 2; }", timeout=15000)
+            pg.wait_for_function("() => { const d = BAGRENATION.dj(); return d.paused && (d.st === 2 || (d.lv.role === 'ouvinte' && d.lv.src < 0.003)); }", timeout=15000)
         p1 = [pos(pg)[0] for pg in (a, b, c)]
         a.wait_for_timeout(2000)
         p2 = [pos(pg)[0] for pg in (a, b, c)]
@@ -218,18 +252,18 @@ def run(base, shots):
 
         # 8. volume e mudo da música só de quem mexe; som da sala desligado cala a música
         a.locator("#djVol").fill("20")
-        a.wait_for_function("() => BAGRENATION.dj().pv === 20")
-        assert dj(b)["pv"] == 70, dj(b)
+        a.wait_for_function("() => BAGRENATION.dj().vol === 20")
+        assert dj(b)["vol"] == 70, dj(b)
         a.click("#djMute")
-        a.wait_for_function("() => BAGRENATION.dj().pm === true")
-        assert dj(b)["pm"] is False and dj(c)["pm"] is False
+        a.wait_for_function("() => { const d = BAGRENATION.dj(); return d.mute === true && d.lv.out === 0; }")
+        assert dj(b)["mute"] is False and dj(c)["mute"] is False and dj(b)["lv"]["out"] > 0.003
         a.click("#djMute")
-        a.wait_for_function("() => BAGRENATION.dj().pm === false")
+        a.wait_for_function("() => BAGRENATION.dj().mute === false")
         b.click("#deafBtn")
-        b.wait_for_function("() => BAGRENATION.dj().pm === true")
+        b.wait_for_function("() => { const d = BAGRENATION.dj(); return d.mute === true && d.lv.out === 0; }")
         b.click("#deafBtn")
-        b.wait_for_function("() => BAGRENATION.dj().pm === false")
-        assert dj(a)["pv"] == 20 and dj(b)["pv"] == 70
+        b.wait_for_function("() => BAGRENATION.dj().mute === false")
+        assert dj(a)["vol"] == 20 and dj(b)["vol"] == 70
         step("volume 20% e mudo só da música valem só para a Ana; Bruno desliga o som da sala e a música cala só para ele")
 
         # 9. /skip (Cris) e pular pelo botão; vídeo que não toca embutido é pulado sozinho com aviso
@@ -238,7 +272,7 @@ def run(base, shots):
         c.click("#chanBtn")  # celular: um canal por vez; Cris vai para o #chat e a música segue tocando
         c.click("#chanChat")
         c.wait_for_timeout(1500)
-        assert dj(c)["st"] == 1, dj(c)
+        playing(c, dj(a)["id"], 10000)
         say(c, "/skip")
         last_dj(a, "pulou Big Buck Bunny")
         for pg in (a, b, c):
@@ -250,7 +284,7 @@ def run(base, shots):
         last_dj(b, "Pulei para a próxima", timeout=30000)
         for pg in (a, b, c):
             pg.wait_for_function("t => BAGRENATION.dj().title === t", arg=after)
-        step(f"/skip da Cris pula para todos; vídeo que não existe é pulado sozinho (sem procurar outra versão), o DJ avisa no chat e segue para {after}")
+        step(f"/skip da Cris pula para todos; vídeo que não existe é pulado sozinho (sem procurar outra versão), o DJ avisa no painel de música e segue para {after}")
 
         # 10. Me at the zoo (19 s) acaba sozinho e a fila anda; no fim da fila o DJ sai da lista
         a.evaluate("() => BAGRENATION.musSend('add', { items: [{ id: 'jNQXAC9IVRw', t: 'Me at the zoo (fim)', a: 'jawed', d: 19 }], now: true })")
@@ -269,10 +303,13 @@ def run(base, shots):
 
         # 11. comandos que só respondem para quem pediu; voz segue
         say(a, "/queue")
-        expect(a.locator("#chatLog .msg.ephem").last).to_contain_text("A fila está vazia")
-        expect(b.locator("#chatLog .msg.ephem")).to_have_count(0)
+        last_dj(a, "A fila está vazia")
+        a.wait_for_timeout(1000)
+        assert not feed_has(b, "A fila está vazia"), "resposta do /queue da Ana apareceu para o Bruno"
+        assert a.locator("#chatLog .msg.ephem").count() == 0
         say(a, "/ajuda")
-        expect(a.locator("#chatLog .msg.ephem").last).to_contain_text("!play")
+        last_dj(a, "!play")
+        assert not feed_has(b, "!play")
         say(a, "/ola isto não é comando")
         expect(b.locator("#chatLog .msg").last).to_contain_text("/ola isto não é comando")
         T.voice_ready(a, 2)
@@ -295,10 +332,15 @@ def run(base, shots):
         g, _ = synced([a, b, c], label="nome no painel")
         assert dj(a)["results"] is False, "abriu a lista em vez de tocar"
         step(f"nome no painel + Enter: a 1ª música achada ({dj(a)['title']}) toca para os 3 em {took:.1f} s, sem escolher em lista (diferença {g:.2f} s)")
+        up_n = "n => { const d = BAGRENATION.dj(); return d.q.length - d.i - 1 >= n; }"  # S-2780: espera a fila, não um aviso antigo com o mesmo texto
+        n0 = feed_n(a)
         say(b, "/play rick astley never gonna give you up")
-        last_dj(a, "Na fila · #1")
+        a.wait_for_function("([n0, t]) => window.__djfeed.slice(n0).some((x) => x.includes(t))", arg=[n0, "Na fila (#1)"], timeout=30000)
+        b.wait_for_function(up_n, arg=1, timeout=30000)
+        n0 = feed_n(a)
         say(c, "/play https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
-        last_dj(a, "Na fila · #2")
+        a.wait_for_function("([n0, t]) => window.__djfeed.slice(n0).some((x) => x.includes(t))", arg=[n0, "Na fila (#2)"], timeout=30000)
+        b.wait_for_function(up_n, arg=2, timeout=30000)
         d = dj(b)
         assert len(d["q"]) - d["i"] - 1 == 2 and all("rick" in t.lower() or "never" in t.lower() for t in d["q"][d["i"] + 1:]), d["q"]
         step(f"/play <nome> com música tocando entra na fila; link de faixa do Spotify vira a mesma música no YouTube ({d['q'][-1]})")
@@ -312,9 +354,9 @@ def run(base, shots):
             pg.wait_for_function("() => BAGRENATION.dj().id === null")
 
         # 13. playlist por link no chat (sem a Data API: o player lista os vídeos e o servidor pega os títulos)
-        n_bot = b.locator("#chatLog .msg.is-bot").count()
+        n_bot = feed_n(b)
         say(a, f"/play {PLAYLIST}")
-        b.wait_for_function("n => document.querySelectorAll('#chatLog .msg.is-bot').length > n", arg=n_bot, timeout=45000)
+        b.wait_for_function("n => window.__djfeed.slice(n).some((x) => / músicas( de .+)? na fila/.test(x))", arg=n_bot, timeout=45000)  # S-2780: 'Ana pôs 17 músicas na fila.' (playlist do YouTube não tem nome sem a Data API)
         a.wait_for_function("() => BAGRENATION.dj().q.length >= 2", timeout=45000)
         d = dj(a)
         assert len(d["q"]) >= 2, d["q"]
@@ -343,9 +385,9 @@ if __name__ == "__main__":
     shots = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
     T.SHOTS = shots
     if len(sys.argv) > 1 and sys.argv[1].startswith("http"):
+        D.TONE["url"] = f"{sys.argv[1]}__tom.wav"  # base externa: o __tom.wav precisa estar na pasta dela (como no test_s0065_dj)
         run(sys.argv[1], shots)
     else:
-        h = functools.partial(type("Q", (http.server.SimpleHTTPRequestHandler,), {"log_message": lambda *a: None}), directory=str(T.ROOT))
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        run(f"http://127.0.0.1:{srv.server_address[1]}/", shots)
+        base = D.site_server()  # S-2777: serve também o tom do app de PC simulado
+        D.TONE["url"] = f"{base}__tom.wav"
+        run(base, shots)

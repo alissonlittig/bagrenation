@@ -34,8 +34,18 @@ CASES = [  # (rótulo, pedido, como, mínimo na fila depois do conserto)
 END = ("Pronto:", "não existe", "Não achei", "Não consegui", "Cole o link", "não respondeu")
 
 
+# S-2780: desde a 1.8.2 (S-0059) os avisos do DJ vão para o painel de música (#djFeed) e os curtos somem em 6 s:
+# este observador guarda o texto de cada aviso que entra (vale para o app e para o site).
+FEED_JS = """(() => {
+  // S-2782: observa o documento todo desde o início (o #djFeed ainda não existe quando o script entra)
+  window.__djfeed = [];
+  const add = (n) => { if (n.nodeType === 1 && n.tagName === 'LI' && n.classList.contains('dj-fi') && n.parentElement && n.parentElement.id === 'djFeed') window.__djfeed.push(n.textContent); };
+  new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) add(n); }).observe(document, { childList: true, subtree: true });
+})();"""
+
+
 def bots(pg):
-    return pg.evaluate("() => [...document.querySelectorAll('#chatLog .msg.is-bot')].map((e) => e.innerText)")
+    return pg.evaluate("() => window.__djfeed || []")
 
 
 def say(pg, text):
@@ -66,6 +76,7 @@ def main():
             a.set_default_timeout(30000)
             E.wait(a, "!!window.__TAURI__ && document.readyState === 'complete'", 30000)
             ver = a.evaluate("() => window.__TAURI__.app ? window.__TAURI__.app.getVersion() : ''")
+            a.add_init_script(FEED_JS)
             a.evaluate(f"location.search = '?servidor={E.SRV}'")
             E.wait(a, "document.readyState === 'complete' && location.search.includes('servidor')", 20000)
             if a.locator("#nameDlg").is_visible():

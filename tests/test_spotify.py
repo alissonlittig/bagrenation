@@ -36,7 +36,8 @@ CASES = [  # (rótulo, link, como pede, mínimo na fila depois do conserto)
 
 
 def bot_texts(pg):
-    return pg.evaluate("() => [...document.querySelectorAll('#chatLog .msg.is-bot')].map((e) => e.innerText)")
+    # S-2778: desde a 1.8.2 o Bagre DJ fala no painel de música (#djFeed), não no chat; o test_musica.page() guarda tudo em window.__djfeed
+    return pg.evaluate("() => window.__djfeed || []")
 
 
 def toasts(pg):

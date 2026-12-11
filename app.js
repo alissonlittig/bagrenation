@@ -116,7 +116,8 @@
     st: new Map(),            // canal de voz -> { q, i, at, pos, paused, loop, v }
     off: null, rtt: Infinity, // relógio do servidor menos o meu (ms)
     frame: null, ready: false, tk: null, hello: 0, // iframe do player e o último aviso dele
-    aud: null, urls: new Map(), fb: new Set(), pre: '', // app (S-1580): <audio> com o endereço do yt-dlp; fb = vídeos que voltaram ao player oficial
+    aud: null, blobs: new Map(), fb: new Set(), pre: '', // anfitrião (S-2777): <audio> com os bytes do yt-dlp, no Web Audio
+    host: '', in: null, ac: null, lac: null, track: null, dest: null, gLocal: null, anSend: null, anOut: null, err: '', errAt: 0, wantAt: 0, // S-2777: quem toca e o som recebido
     loaded: '', loadAt: 0, fixAt: 0, endSent: '', durSent: '', badSent: '', sentVol: '', blocked: false, err153: false,
     vol: Number.isFinite(djVol0) && store('djvol') !== null ? Math.min(100, Math.max(0, djVol0)) : 70,
     mute: store('djmute') === '1',
@@ -338,7 +339,7 @@
   }
 
   // voice: só o canal de sempre, para a versão antiga (que não conhece vch) não tentar falar com outro canal
-  const hello = () => ({ t: 'hello', uid: myUid, name: myName, av: myAv, voice: inVoice && myVch === 'voz', vch: inVoice ? myVch : '', sharing: !!local, muted: voice.muted || !voice.track, deaf: voice.deaf, talking: voice.talking, cam: !!cam.track, camPaused: cam.paused });
+  const hello = () => ({ t: 'hello', uid: myUid, name: myName, av: myAv, voice: inVoice && myVch === 'voz', vch: inVoice ? myVch : '', sharing: !!local, muted: voice.muted || !voice.track, deaf: voice.deaf, talking: voice.talking, cam: !!cam.track, camPaused: cam.paused, djh: DJH, djr: true }); // S-2777: djh = posso tocar o DJ (app de PC); djr = recebo o som do DJ pela call
   function send(e, msg) { if (e.conn && e.conn.open) e.conn.send(msg); }
   function broadcast(msg) { for (const e of peers.values()) send(e, msg); }
 
@@ -370,6 +371,7 @@
         else if (!first && (after || !inVoice) && MOB && MOB.hidden()) MOB.notify(`${e.name} entrou ${where}`);
       }
       if (!e.sharing) { e.stopped = false; removeStream(e); }
+      e.djh = d.djh === true; e.djr = d.djr === true;
       e.camCap = typeof d.cam === 'boolean'; // versão antiga não manda o campo: não recebe oferta de câmera
       e.camOn = d.cam === true && !!e.vch;
       e.camPaused = e.camOn && d.camPaused === true;
@@ -405,6 +407,8 @@
       voiceFlush(e);
     } else if (d.t === 'cam') {
       onCam(e, d);
+    } else if (d.t === 'djx') {
+      onDjx(e, d);
     } else if (d.t === 'bye') {
       dropPeer(e.id);
     }
@@ -420,6 +424,7 @@
     removeStream(e);
     voiceClose(e);
     camDrop(e);
+    djDrop(e);
     e.audio.remove();
     if (e.named && withMe(e) && !silent && !leaving) { note(`${e.name} saiu do canal de voz`); sfx('out'); }
     renderPeople();
@@ -437,6 +442,7 @@
     voiceClose(e);
     removeStream(e);
     camDrop(e);
+    djDrop(e);
     e.stopped = false; e.nowatch = false; e.talking = false;
     if (e.out) { const c = e.out; e.out = null; c.close(); }
   }
@@ -686,10 +692,11 @@
 
   function stopShare() {
     if (!local) return;
-    local.stream.getTracks().forEach((t) => t.stop());
+    const l = local;
+    local = null; // S-2782: no Android, parar a captura avisa o fim (pararTela) e chama stopShare de novo no meio: roda 1 vez só
+    l.stream.getTracks().forEach((t) => t.stop());
     stopPcAudio();
-    local.tile.el.remove();
-    local = null;
+    l.tile.el.remove();
     for (const e of peers.values()) { e.nowatch = false; if (e.out) e.out.close(); }
     broadcast(hello());
     renderShareUi();
@@ -3035,7 +3042,8 @@
       const at = tk ? (tk.st === 1 ? tk.t + (Date.now() - tk.ts) / 1000 : tk.t) : null;
       return { id: cur && cur.id, k: cur && cur.k, title: cur && cur.t, paused: s ? s.paused : null, target: s && cur ? djPos(s) : null,
         st: tk ? tk.st : null, at, now: Date.now(), pid: tk ? tk.id : '', pv: tk ? tk.v : null, pm: tk ? tk.m : null, ready: dj.ready, frame: !!dj.frame, aud: !!dj.aud, results: !!dj.res, soundMs: dj.aud ? dj.aud.soundMs : null, fb: [...dj.fb], blocked: dj.blocked,
-        q: s ? s.q.map((x) => x.t) : [], i: s ? s.i : -1, loop: s ? s.loop : 'off', auto: s ? !!s.auto : false, stay: s ? s.stay || 0 : 0, off: dj.off, rtt: dj.rtt, vol: dj.vol, mute: dj.mute || voice.deaf, fixes: dj.fixes };
+        q: s ? s.q.map((x) => x.t) : [], i: s ? s.i : -1, loop: s ? s.loop : 'off', auto: s ? !!s.auto : false, stay: s ? s.stay || 0 : 0, off: dj.off, rtt: dj.rtt, vol: dj.vol, mute: dj.mute || voice.deaf, fixes: dj.fixes,
+        host: dj.host, me: myId, lv: djLevels(), err: dj.err, loading: !!(dj.aud && dj.aud.loading), iframes: document.querySelectorAll('iframe[src*="player.html"]:not(.dj-probe), iframe[src*="youtube.com/embed"]').length };
     },
     musSend: (op, extra) => musSend(op, extra || {}),
     band: (limited, avail) => { if (local) checkBand(limited, avail, target(local.stream.getVideoTracks()[0])); return { n: band.n, warned: band.warned }; },
@@ -3057,6 +3065,7 @@
     if (!s || typeof s !== 'object' || !Array.isArray(s.q)) return null;
     const q = s.q.filter((x) => x && /^[A-Za-z0-9_-]{11}$/.test(x.id) && typeof x.k === 'string').map((x) => ({
       k: x.k.slice(0, 16), id: x.id, t: String(x.t || 'Vídeo do YouTube').slice(0, 140), a: String(x.a || '').slice(0, 60), d: Number(x.d) > 0 ? Number(x.d) : 0, by: String(x.by || '').slice(0, 24),
+      c: djArtOk(x.c), sp: djSpOk(x.sp), // S-2777: capa do catálogo (Spotify/Apple) e a faixa do Spotify
     }));
     return { q, i: Number.isInteger(s.i) ? s.i : -1, at: Number(s.at) || 0, pos: Number(s.pos) || 0, paused: s.paused === true, loop: ['off', 'all', 'one'].includes(s.loop) ? s.loop : 'off', v: Number(s.v) || 0,
       auto: s.auto === true, stay: Number(s.stay) || 0 }; // S-0033: autoplay e até quando o DJ espera no canal sem música
@@ -3116,29 +3125,75 @@
     return true;
   }
 
-  // player deste aparelho (só existe enquanto estou num canal de voz com música). No app (S-1580) é um <audio> escondido:
-  // o app pede ao yt-dlp o endereço do áudio do vídeo (cada PC o seu) e nada de vídeo aparece. Se não der, aquele vídeo
-  // volta ao player oficial (dj.fb) e a música não para. O <audio> responde às mesmas ordens e avisa no mesmo formato (dj.tk).
-  function audUrl(id) { // Promise<endereço>: guardado até perto de vencer (o endereço traz expire=<segundos>)
-    const c = dj.urls.get(id);
-    if (c && (c.p || c.exp - Date.now() > 120000)) return c.p || Promise.resolve(c.url);
-    const p = DESK.core.invoke('dj_audio', { id }).then((url) => {
-      const exp = Number(new URL(url).searchParams.get('expire')) * 1000 || Date.now() + 3600000;
-      dj.urls.set(id, { url, exp });
-      return url;
-    }, (err) => { dj.urls.delete(id); throw err; });
-    dj.urls.set(id, { p });
-    if (dj.urls.size > 60) dj.urls.delete(dj.urls.keys().next().value);
+  // S-2777 (1.9.6): o Bagre DJ toca UMA vez e manda o mesmo som para todos pela call, como o bot do Discord.
+  // Quem toca (o "anfitrião") é o app de PC no canal com o menor id: o yt-dlp baixa o áudio (nunca o player do YouTube,
+  // então nunca há anúncio), um <audio> com os bytes entra no Web Audio e sai por 2 caminhos: (a) a trilha do DJ, mandada
+  // a cada pessoa do canal numa conexão só dela (como a câmera), Opus estéreo 160 kb/s; (b) o ganho local = o volume dele.
+  // Quem ouve recebe a trilha e toca pelo próprio ganho: volume do DJ, mutar só o DJ e ensurdecer valem só para ele, e
+  // 0% é silêncio de verdade (o medidor fica depois do ganho). Sem app de PC no canal: aviso claro, nada de player.
+  const DJH = !!DESK; // este aparelho consegue ser a fonte (yt-dlp)
+  const DJ_KBPS = 160;
+  function djSdp(sdp) { // Opus para música: estéreo, 160 kb/s, sem DTX, com FEC
+    const pt = (sdp.match(/a=rtpmap:(\d+) opus\/48000\/2/i) || [])[1];
+    if (!pt) return sdp;
+    const fmtp = `a=fmtp:${pt} minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=${DJ_KBPS * 1000};maxplaybackrate=48000;usedtx=0`;
+    const line = new RegExp(`a=fmtp:${pt} [^\\r\\n]*`);
+    return line.test(sdp) ? sdp.replace(line, fmtp) : sdp.replace(new RegExp(`a=rtpmap:${pt} [^\\r\\n]*`), `$&\r\n${fmtp}`);
+  }
+  function djHostId() { // o anfitrião do meu canal: menor id entre os que têm o app de PC (eu incluído)
+    if (!inVoice || !myId) return '';
+    const ids = DJH ? [myId] : [];
+    for (const e of peers.values()) if (e.ready && e.djh && withMe(e)) ids.push(e.id);
+    ids.sort();
+    return ids[0] || '';
+  }
+  const djRms = (an, buf) => { if (!an) return null; an.getFloatTimeDomainData(buf); let s = 0; for (const v of buf) s += v * v; return Math.sqrt(s / buf.length); };
+  const djBuf = new Float32Array(2048);
+  function djGraph() { // anfitrião: Web Audio com a saída para a call (send) e a saída local (volume dele)
+    if (dj.ac) return dj.ac;
+    const ac = dj.ac = new AudioContext({ latencyHint: 'playback', sampleRate: 48000 });
+    if (voice.out && ac.setSinkId) ac.setSinkId(voice.out).catch(() => {});
+    dj.anSend = ac.createAnalyser(); dj.anSend.fftSize = 2048;
+    dj.dest = ac.createMediaStreamDestination();
+    dj.dest.channelCount = 2;
+    dj.anSend.connect(dj.dest);
+    dj.gLocal = ac.createGain();
+    dj.anOut = ac.createAnalyser(); dj.anOut.fftSize = 2048;
+    dj.gLocal.connect(dj.anOut).connect(ac.destination);
+    dj.track = dj.dest.stream.getAudioTracks()[0];
+    dj.sentVol = '';
+    return ac;
+  }
+  function djBlob(id) { // Promise<blob: URL> com o áudio inteiro (yt-dlp); guarda as 4 últimas (a próxima já fica pronta)
+    const c = dj.blobs.get(id);
+    if (c) return c.p;
+    const p = DESK.core.invoke('dj_bytes', { id }).then((buf) => {
+      const u = URL.createObjectURL(new Blob([buf])); // o tipo o navegador descobre pelo conteúdo (webm, m4a)
+      const it = dj.blobs.get(id);
+      if (it) it.url = u; else URL.revokeObjectURL(u);
+      return u;
+    }, (err) => { dj.blobs.delete(id); throw err; });
+    dj.blobs.set(id, { p, url: '' });
+    while (dj.blobs.size > 4) {
+      const [k, v] = dj.blobs.entries().next().value;
+      if (dj.aud && dj.aud.id === k) break;
+      dj.blobs.delete(k);
+      if (v.url) URL.revokeObjectURL(v.url);
+    }
     return p;
   }
   function audMake() {
+    const ac = djGraph();
     const a = new Audio();
     a.preload = 'auto';
-    const x = dj.aud = { a, id: '', play: false, retried: '', t0: 0, soundMs: null, timer: 0 };
+    const src = ac.createMediaElementSource(a); // mesmo origin (blob:): o som entra no Web Audio
+    src.connect(dj.anSend);
+    src.connect(dj.gLocal);
+    const x = dj.aud = { a, src, id: '', play: false, retried: '', t0: 0, soundMs: null, timer: 0, loading: false };
     const tell = () => {
       if (dj.aud !== x) return;
       const st = !x.id ? -1 : a.ended ? 0 : !a.src ? 3 : a.paused ? (x.play ? 3 : 2) : a.readyState < 3 ? 3 : 1;
-      dj.tk = { st, t: a.currentTime || 0, d: Number.isFinite(a.duration) ? a.duration : 0, id: x.id, ts: Date.now(), v: Math.round(a.volume * 100), m: a.muted };
+      dj.tk = { st, t: a.currentTime || 0, d: Number.isFinite(a.duration) ? a.duration : 0, id: x.id, ts: Date.now(), v: dj.vol, m: dj.mute || voice.deaf };
     };
     x.timer = setInterval(tell, 250);
     for (const ev of ['playing', 'pause', 'ended', 'waiting', 'seeked']) a.addEventListener(ev, tell);
@@ -3148,88 +3203,183 @@
       if (cur && cur.id === x.id) a.currentTime = djPos(s);
       if (x.play) a.play().catch(() => {});
     });
-    a.addEventListener('error', () => { if (a.src && x.id) audFail(x, x.id, true); });
+    a.addEventListener('error', () => { if (a.src && x.id) audFail(x, x.id, 'o arquivo de áudio não abriu'); });
     dj.ready = true; dj.tk = null; dj.loaded = ''; dj.sentVol = '';
   }
-  function audFail(x, id, media) { // endereço vencido: pede outro 1 vez; senão este vídeo toca pelo player oficial
+  function audFail(x, id, why) { // o áudio direto falhou: 1 nova tentativa; depois avisa e pula (nunca o player do YouTube)
     if (dj.aud !== x || x.id !== id) return;
-    if (media && x.retried !== id) { x.retried = id; dj.urls.delete(id); x.id = ''; dj.loaded = ''; djSync(); return; }
-    console.warn('Bagre DJ: áudio direto falhou, usando o player do YouTube', id);
-    dj.fb.add(id);
-    djSync();
+    x.loading = false;
+    const it = dj.blobs.get(id); dj.blobs.delete(id); if (it && it.url) URL.revokeObjectURL(it.url);
+    if (x.retried !== id) { x.retried = id; x.id = ''; dj.loaded = ''; djSync(); return; }
+    const s = dj.st.get(myVch), cur = djCur(s);
+    console.warn('Bagre DJ: áudio direto falhou', id, why);
+    if (!cur || cur.id !== id || dj.badSent === cur.k) return;
+    dj.badSent = cur.k;
+    dj.err = `Não consegui tocar “${cur.t}” (${String(why || 'o YouTube recusou').slice(0, 90)}). Pulei para a próxima.`;
+    dj.errAt = Date.now();
+    musSend('bad', { k: cur.k, code: /unavailable|private/i.test(String(why)) ? 100 : 150 });
   }
   function audRun(d) {
     const x = dj.aud, a = x.a;
+    if (dj.ac && dj.ac.state === 'suspended') dj.ac.resume().catch(() => {});
     if (d.op === 'load') {
       if (d.id === x.id) { if (a.src) a.currentTime = d.at; x.play = d.play; if (d.play) a.play().catch(() => {}); else a.pause(); return; }
-      x.id = d.id; x.play = d.play; x.t0 = performance.now(); x.soundMs = null;
+      x.id = d.id; x.play = d.play; x.t0 = performance.now(); x.soundMs = null; x.loading = true;
       a.pause(); a.removeAttribute('src'); a.load();
-      audUrl(d.id).then((url) => { if (dj.aud === x && x.id === d.id) a.src = url; }, () => audFail(x, d.id, false));
+      djBlob(d.id).then((url) => { if (dj.aud === x && x.id === d.id) { x.loading = false; a.src = url; } }, (err) => audFail(x, d.id, String(err)));
     } else if (d.op === 'play') { x.play = true; if (a.src) a.play().catch(() => {}); }
     else if (d.op === 'pause') { x.play = false; a.pause(); }
     else if (d.op === 'seek') { if (a.src) a.currentTime = Math.max(0, Number(d.at) || 0); }
-    else if (d.op === 'vol') { a.volume = Math.max(0, Math.min(100, d.v)) / 100; a.muted = d.m === true; }
-    else if (d.op === 'stop') { x.id = ''; x.play = false; a.pause(); a.removeAttribute('src'); a.load(); }
+    else if (d.op === 'stop') { x.id = ''; x.play = false; x.loading = false; a.pause(); a.removeAttribute('src'); a.load(); }
   }
-  function djCmd(msg) { if (dj.aud) { audRun(msg); return; } if (dj.frame && dj.frame.contentWindow) dj.frame.contentWindow.postMessage({ bp: 1, ...msg }, PLAYER_ORIGIN); }
-  function djFrame() {
-    const f = dj.frame = document.createElement('iframe');
-    f.src = PLAYER;
-    f.title = 'Player do YouTube do Bagre DJ';
-    f.allow = 'autoplay; encrypted-media; picture-in-picture';
-    f.referrerPolicy = 'strict-origin-when-cross-origin';
-    dj.ready = false; dj.tk = null; dj.loaded = ''; dj.sentVol = '';
-    clearInterval(dj.hello);
-    dj.hello = setInterval(() => { if (dj.frame !== f || dj.ready) clearInterval(dj.hello); else djCmd({ op: 'hello' }); }, 400);
-    $('djFrame').replaceChildren(f);
+  function djCmd(msg) { if (dj.aud) audRun(msg); }
+  function djKill() { // paro de tocar aqui (saí da call, outro virou o anfitrião)
+    if (dj.aud) { clearInterval(dj.aud.timer); audRun({ op: 'stop' }); try { dj.aud.src.disconnect(); } catch { /* já solto */ } dj.aud = null; }
+    dj.ready = false; dj.tk = null; dj.loaded = ''; dj.blocked = false;
   }
-  function djKill() {
-    clearInterval(dj.hello);
-    if (dj.aud) { clearInterval(dj.aud.timer); audRun({ op: 'stop' }); dj.aud = null; }
-    if (dj.frame) dj.frame.remove();
-    dj.frame = null; dj.ready = false; dj.tk = null; dj.loaded = ''; dj.blocked = false;
+  // --- conexões do som do DJ (anfitrião -> cada ouvinte), negociadas pelo canal de dados como a câmera ---
+  const djPc = () => new RTCPeerConnection(Peer.pcConfig());
+  function djShut(l) { if (l) { l.pc.onicecandidate = l.pc.onconnectionstatechange = l.pc.ontrack = null; l.pc.close(); } }
+  function djShutOut(e) { const l = e.djOut; e.djOut = null; djShut(l); }
+  function djInClose() {
+    const r = dj.in;
+    dj.in = null;
+    if (!r) return;
+    djShut(r.l);
+    try { r.src.disconnect(); r.gain.disconnect(); } catch { /* já solto */ }
+    r.el.srcObject = null; r.el.remove();
   }
-  window.addEventListener('message', (ev) => {
-    if (!dj.frame || ev.source !== dj.frame.contentWindow || ev.origin !== PLAYER_ORIGIN) return;
-    const d = ev.data;
-    if (!d || d.bp !== 1) return;
-    if (d.ev === 'ready') { dj.ready = true; dj.loaded = ''; dj.sentVol = ''; djSync(); }
-    else if (d.ev === 'tick') { dj.tk = { st: Number(d.st), t: Number(d.t) || 0, d: Number(d.d) || 0, id: String(d.id || ''), ts: Date.now(), v: Number(d.v), m: d.m === true }; }
-    else if (d.ev === 'error') {
-      const s = dj.st.get(myVch);
-      const cur = djCur(s);
-      const code = Number(d.code);
-      if (!cur || d.id !== cur.id) return;
-      if ([2, 100, 101, 150].includes(code)) {
-        if (dj.badSent === cur.k) return;
-        dj.badSent = cur.k;
-        musSend('bad', { k: cur.k, code });
-      } else if (code === 153 && !dj.err153) { dj.err153 = true; toast('O YouTube recusou o player aqui (erro 153). Avise no #chat.', 8000); }
+  function djDrop(e) { djShutOut(e); if (dj.in && dj.in.e === e) djInClose(); }
+  function djFlush(l) { if (!l.pc.remoteDescription) return; for (const c of l.queue.splice(0)) l.pc.addIceCandidate(c).catch(() => {}); }
+  function djOffer(e) { // anfitrião: mando o som do DJ para esta pessoa
+    if (!dj.track || !e.djr || !withMe(e) || !e.conn || !e.conn.open) return;
+    djShutOut(e);
+    const l = { pc: djPc(), cid: randomCode(10), queue: [], at: Date.now() };
+    const pc = l.pc;
+    e.djOut = l; e.djAt = Date.now();
+    l.sender = pc.addTransceiver(dj.track, { direction: 'sendonly', streams: [dj.dest.stream] }).sender;
+    pc.onicecandidate = (ev) => { if (ev.candidate && e.djOut === l) send(e, { t: 'djx', k: 'i', c: l.cid, i: ev.candidate.toJSON() }); };
+    pc.onconnectionstatechange = () => {
+      if (e.djOut !== l) return;
+      if (pc.connectionState === 'connected') {
+        e.djFails = 0;
+        const p = l.sender.getParameters();
+        if (p.encodings && p.encodings.length) { Object.assign(p.encodings[0], { maxBitrate: DJ_KBPS * 1000, priority: 'medium' }); l.sender.setParameters(p).catch(() => {}); }
+      }
+      if (pc.connectionState === 'failed') { djShutOut(e); e.djFails = (e.djFails || 0) + 1; }
+    };
+    pc.createOffer()
+      .then((o) => pc.setLocalDescription({ type: 'offer', sdp: djSdp(o.sdp) }))
+      .then(() => { if (e.djOut === l) send(e, { t: 'djx', k: 'o', c: l.cid, sdp: pc.localDescription.sdp }); })
+      .catch((err) => { console.warn('BAGRENATION: oferta do som do DJ falhou', err); if (e.djOut === l) djShutOut(e); });
+  }
+  async function djAnswer(e, d) { // ouvinte: o anfitrião está mandando o som do DJ
+    djInClose();
+    const l = { pc: djPc(), cid: d.c, queue: [], at: Date.now() };
+    const pc = l.pc;
+    const el = document.body.appendChild(Object.assign(document.createElement('audio'), { autoplay: true, muted: true })); // só segura o fluxo (o Chrome exige para o Web Audio receber)
+    if (!dj.lac) {
+      dj.lac = new AudioContext({ latencyHint: 'playback' });
+      if (voice.out && dj.lac.setSinkId) dj.lac.setSinkId(voice.out).catch(() => {});
     }
-  });
-  function djVolume() {
-    const m = dj.mute || voice.deaf; // som da sala desligado também cala a música (como no Discord)
-    const key = `${dj.vol}|${m}`;
-    if (key === dj.sentVol) return;
-    dj.sentVol = key;
-    djCmd({ op: 'vol', v: dj.vol, m });
+    const r = dj.in = { e, l, el, src: null, gain: dj.lac.createGain(), anIn: dj.lac.createAnalyser(), anOut: dj.lac.createAnalyser(), at: Date.now() };
+    r.anIn.fftSize = r.anOut.fftSize = 2048;
+    r.gain.connect(r.anOut).connect(dj.lac.destination);
+    dj.sentVol = '';
+    pc.onicecandidate = (ev) => { if (ev.candidate && dj.in === r) send(e, { t: 'djx', k: 'i', c: l.cid, i: ev.candidate.toJSON() }); };
+    pc.ontrack = (ev) => {
+      if (dj.in !== r) return;
+      ev.receiver.jitterBufferTarget = 0.06; // música: um pouco de folga contra picote, ainda abaixo de 100 ms
+      const ms = new MediaStream([ev.track]);
+      el.srcObject = ms;
+      el.play().catch(() => {});
+      r.src = dj.lac.createMediaStreamSource(ms);
+      r.src.connect(r.anIn);
+      r.src.connect(r.gain);
+      djVolume();
+      if (dj.lac.state === 'suspended') dj.lac.resume().catch(() => {});
+    };
+    pc.onconnectionstatechange = () => { if (dj.in === r && pc.connectionState === 'failed') djInClose(); };
+    try {
+      await pc.setRemoteDescription({ type: 'offer', sdp: djSdp(d.sdp) });
+      const a = await pc.createAnswer();
+      await pc.setLocalDescription({ type: 'answer', sdp: djSdp(a.sdp) });
+      if (dj.in !== r) return;
+      send(e, { t: 'djx', k: 'a', c: l.cid, sdp: pc.localDescription.sdp });
+      djFlush(l);
+    } catch (err) {
+      console.warn('BAGRENATION: som do DJ recebido não abriu', err);
+      if (dj.in === r) djInClose();
+    }
+  }
+  function onDjx(e, d) {
+    if (d.k === 'w') { if (dj.host === myId && dj.track && (!e.djOut || Date.now() - e.djOut.at > 4000)) djOffer(e); return; } // "não estou ouvindo o DJ"
+    if (typeof d.c !== 'string' || d.c.length > 24) return;
+    const out = e.djOut && e.djOut.cid === d.c ? e.djOut : null;
+    const inn = dj.in && dj.in.e === e && dj.in.l.cid === d.c ? dj.in.l : null;
+    if (d.k === 'i') {
+      const l = out || inn;
+      if (!l || !d.i || typeof d.i !== 'object' || l.queue.length > 60) return;
+      l.queue.push(d.i); djFlush(l); return;
+    }
+    if (typeof d.sdp !== 'string' || d.sdp.length > 40000) return;
+    if (d.k === 'o') { if (withMe(e) && e.djh) djAnswer(e, d); } else if (d.k === 'a' && out && out.pc.signalingState === 'have-local-offer') {
+      out.pc.setRemoteDescription({ type: 'answer', sdp: djSdp(d.sdp) })
+        .then(() => { if (e.djOut === out) djFlush(out); })
+        .catch((err) => { console.warn('BAGRENATION: resposta do som do DJ recusada', err); if (e.djOut === out) djShutOut(e); });
+    }
+  }
+  function djCheck(now) { // manutenção: anfitrião manda para quem falta; ouvinte pede se o som não chegou
+    const me = dj.host && dj.host === myId;
+    for (const e of peers.values()) {
+      if (!me || !withMe(e)) { if (e.djOut) djShutOut(e); continue; }
+      const st = e.djOut && e.djOut.pc.connectionState;
+      const wait = Math.min(60000, 6000 * (1 + (e.djFails || 0)));
+      if (dj.track && e.djr && (!e.djOut || st === 'closed' || st === 'failed') && now - (e.djAt || 0) > wait) djOffer(e);
+    }
+    if (me) { if (dj.in) djInClose(); return; }
+    const h = dj.host ? peers.get(dj.host) : null;
+    if (dj.in && (!h || dj.in.e !== h)) djInClose(); // o anfitrião mudou ou saiu
+    if (!h) return;
+    const st = dj.in && dj.in.l.pc.connectionState;
+    const stuck = !dj.in || st === 'disconnected' || st === 'failed' || (st !== 'connected' && now - dj.in.at > 10000);
+    if (stuck && now - (dj.wantAt || 0) > 6000) { dj.wantAt = now; send(h, { t: 'djx', k: 'w' }); }
+  }
+  function djVolume() { // o volume do DJ e o mutar valem só aqui; 0% e mudo = ganho 0 (silêncio de verdade)
+    const g = dj.mute || voice.deaf ? 0 : Math.max(0, Math.min(100, dj.vol)) / 100;
+    if (dj.gLocal) dj.gLocal.gain.value = g;
+    if (dj.in) dj.in.gain.gain.value = g;
+  }
+  function djLevels() { // para o teste e o diagnóstico: o que sai no meu alto-falante (depois do volume) e o que chega
+    const me = dj.host && dj.host === myId;
+    if (me) return { role: 'anfitriao', out: djRms(dj.anOut, djBuf), src: djRms(dj.anSend, djBuf), ac: dj.ac ? dj.ac.state : '' };
+    if (dj.in) return { role: 'ouvinte', out: djRms(dj.in.anOut, djBuf), src: djRms(dj.in.anIn, djBuf), ac: dj.lac ? dj.lac.state : '', conn: dj.in.l.pc.connectionState };
+    return { role: '', out: null, src: null };
   }
   function djSync() {
-    if (!inVoice) { if (dj.frame || dj.aud) djKill(); renderDj(); return; } // S-0065: o <audio> do app de PC também (antes só o iframe)
+    const host = djHostId();
+    dj.host = host;
+    const me = !!host && host === myId;
+    if (!inVoice || !me) { if (dj.aud) djKill(); }
+    if (!inVoice) { if (dj.in) djInClose(); renderDj(); return; }
+    djVolume();
     const s = dj.st.get(myVch);
     const cur = djCur(s);
     if (!cur) { // nada tocando no meu canal (!stop, !dc, fila acabou, troquei para um canal sem música): o player daqui para
-      if ((dj.frame || dj.aud) && (dj.loaded || (dj.tk && dj.tk.st === 1))) { djCmd({ op: 'stop' }); dj.loaded = ''; }
+      if (dj.aud && (dj.loaded || (dj.tk && dj.tk.st === 1))) { djCmd({ op: 'stop' }); dj.loaded = ''; }
       dj.blocked = false; renderDj(); return;
     }
-    const aud = !!DESK && !dj.fb.has(cur.id);
-    if (aud ? !dj.aud : !dj.frame) { djKill(); if (aud) audMake(); else djFrame(); }
-    renderDj();
-    if (!dj.ready) return;
-    djVolume();
-    const key = `${cur.k}:${s.at}:${s.paused}`;
     const target = djPos(s);
     if (cur.d && !s.paused && target > cur.d + 4 && dj.endSent !== cur.k + s.at) { dj.endSent = cur.k + s.at; musSend('ended', { k: cur.k }); return; } // passou do fim sem ninguém ouvindo
+    if (!me) { // ouço o som do anfitrião (ou aviso que ninguém pode tocar)
+      dj.blocked = !!dj.in && !!dj.in.src && dj.lac && dj.lac.state !== 'running';
+      if (dj.blocked) dj.lac.resume().catch(() => {});
+      renderDj(); return;
+    }
+    if (!dj.aud) audMake();
+    renderDj();
+    if (!dj.ready) return;
+    const key = `${cur.k}:${s.at}:${s.paused}`;
     if (dj.loaded !== key) { // música nova, pausa, volta ou pulo de posição: manda o player para o ponto certo
       dj.loaded = key; dj.loadAt = Date.now(); dj.fixAt = Date.now();
       djCmd({ op: 'load', id: cur.id, at: target, play: !s.paused });
@@ -3251,11 +3401,27 @@
     } else {
       if (tk.st === 2 || tk.st === 5 || tk.st === -1) { if (late > 1000) { dj.fixAt = Date.now(); djCmd({ op: 'play' }); } }
       else if (tk.st === 1 && Math.abs(est - target) > 1 && late > 2500) { dj.fixAt = Date.now(); dj.fixes++; djCmd({ op: 'seek', at: target + 0.15 }); }
-      dj.blocked = tk.st !== 1 && tk.st !== 3 && Date.now() - dj.loadAt > 5000; // navegador barrou o som sem um clique
+      dj.blocked = (tk.st !== 1 && tk.st !== 3 && !dj.aud.loading && Date.now() - dj.loadAt > 5000) || (dj.ac && dj.ac.state !== 'running'); // navegador barrou o som sem um clique
       const nx = s.q[s.i + 1];
-      if (dj.aud && tk.st === 1 && nx && dj.pre !== nx.k) { dj.pre = nx.k; audUrl(nx.id).catch(() => {}); } // a próxima já fica pronta
+      if (tk.st === 1 && nx && dj.pre !== nx.k) { dj.pre = nx.k; djBlob(nx.id).catch(() => {}); } // a próxima já fica pronta
     }
     $('djTap').hidden = !dj.blocked;
+  }
+  // S-2777: capa e nome vêm do catálogo (Spotify pelo link, Apple Music/iTunes pela busca por nome); o YouTube só dá o som.
+  const djArtOk = (u) => (typeof u === 'string' && /^https:\/\/(i\.scdn\.co\/image\/[A-Za-z0-9]{20,64}|is[0-9]{1,2}-ssl\.mzstatic\.com\/image\/thumb\/[A-Za-z0-9._\/-]{10,300}|cdn-images\.dzcdn\.net\/images\/cover\/[a-f0-9]{32}\/[0-9x-]{5,40}\.jpg)$/.test(u) ? u : '');
+  const djSpOk = (v) => (typeof v === 'string' && /^[A-Za-z0-9]{22}$/.test(v) ? v : '');
+  function djArt(img, x, hq) { // S-2780: a capa vem só do servidor (x.c); o navegador não pede nada ao Spotify (CORS barra)
+    img.dataset.art = String(x.k || x.id || '');
+    img.src = djArtOk(x.c) || thumb(x.id, hq);
+  }
+  function djWhy(cur) { // a linha que diz por que a música não está saindo (nunca cai no player com anúncio)
+    if (dj.err && Date.now() - dj.errAt < 15000) return dj.err;
+    if (!cur) return '';
+    if (!dj.host) return 'Ninguém neste canal está com o app de PC aberto. O Bagre DJ toca por um app de PC e manda o som para todos, sem anúncio. Abra o BAGRENATION no PC para ouvir.';
+    if (dj.host === myId) return dj.aud && dj.aud.loading ? 'Baixando a música (alguns segundos)…' : '';
+    const h = peers.get(dj.host);
+    if (!dj.in || dj.in.l.pc.connectionState !== 'connected') return `Ligando o som do DJ (sai do app de PC de ${h ? h.name : 'alguém'})…`;
+    return '';
   }
   setInterval(() => { if (room) { djSync(); djProgress(); djCardsTick(); djBeat(); } }, 500);
 
@@ -3274,13 +3440,12 @@
     $('dj').classList.toggle('is-playing', !!cur && !s.paused);
     paintAvatar(document.querySelector('#dj .dj-av'), 'Bagre DJ', 'dj');
     if (!show) return;
-    const live = here && !!dj.frame;
-    $('djFrame').hidden = !live || !cur;
+    $('djFrame').hidden = true; // S-2777: nunca mais player do YouTube na tela
     $('djCover').hidden = !cur; // a capa fica por cima: nada de vídeo na tela (S-1580)
-    if (cur && $('djCover').dataset.id !== cur.id) { $('djCover').dataset.id = cur.id; $('djCover').src = thumb(cur.id, true); }
+    if (cur && $('djCover').dataset.k !== cur.k) { $('djCover').dataset.k = cur.k; djArt($('djCover'), cur, true); }
     $('djIdle').hidden = !!cur;
     $('djIdleText').textContent = s && s.q.length && !cur ? 'A fila acabou' : 'Nada tocando';
-    $('djState').textContent = !cur ? 'Bagre DJ' : s.paused ? 'Pausado' : here ? 'Tocando agora' : `Tocando agora em ${chanLabel(ch)}`;
+    $('djState').textContent = !cur ? 'Bagre DJ' : here && !dj.host ? 'Sem som: falta um app de PC no canal' : s.paused ? 'Pausado' : here ? 'Tocando agora' : `Tocando agora em ${chanLabel(ch)}`;
     $('djTitle').textContent = cur ? cur.t : 'Peça uma música';
     $('djTitle').title = cur ? cur.t : '';
     $('djBy').textContent = cur ? [cur.a, cur.by && `pedido por ${cur.by}`].filter(Boolean).join(' · ') : here ? 'Busque aqui do lado ou mande /play <nome ou link> no chat.' : '';
@@ -3304,7 +3469,7 @@
     if (document.activeElement !== $('djVol')) $('djVol').value = String(dj.vol);
     $('djVol').style.setProperty('--fill', `${dj.vol}%`);
     $('djVolOut').textContent = m ? 'mudo' : `${dj.vol}%`;
-    const note = !inVoice ? 'Entre no canal de voz para ouvir e controlar a música.' : !here ? `Você está em ${chanLabel(myVch)}. Entre neste canal para ouvir.` : '';
+    const note = !inVoice ? 'Entre no canal de voz para ouvir e controlar a música.' : !here ? `Você está em ${chanLabel(myVch)}. Entre neste canal para ouvir.` : djWhy(cur);
     $('djNote').hidden = !note;
     $('djNote').textContent = note;
     $('djTap').hidden = !here || !dj.blocked;
@@ -3319,7 +3484,9 @@
     li.className = 'dj-item';
     if (x.k) li.dataset.k = x.k;
     if (n) li.append(Object.assign(document.createElement('span'), { className: 'dj-n', textContent: String(n) }));
-    li.append(Object.assign(document.createElement('img'), { className: 'dj-thumb', src: thumb(x.id), alt: '', loading: 'lazy', width: 64, height: 36 }));
+    const art = Object.assign(document.createElement('img'), { className: 'dj-thumb', alt: '', loading: 'lazy', width: 64, height: 36 });
+    djArt(art, x);
+    li.append(art);
     const info = Object.assign(document.createElement('span'), { className: 'dj-info' });
     info.append(Object.assign(document.createElement('span'), { className: 'dj-t', textContent: x.t, title: x.t }),
       Object.assign(document.createElement('span'), { className: 'dj-a', textContent: [x.d ? mmss(x.d) : '', x.a, x.by && `por ${x.by}`].filter(Boolean).join(' · ') }));
@@ -3500,7 +3667,8 @@
     el.dataset.ch = String(c.ch || '');
     el.dataset.key = String(c.key || '');
     const t = String(c.t || 'Vídeo do YouTube').slice(0, 140);
-    const img = Object.assign(document.createElement('img'), { className: 'djc-cover', src: thumb(c.id, c.k === 'np'), alt: '', loading: 'lazy' });
+    const img = Object.assign(document.createElement('img'), { className: 'djc-cover', alt: '', loading: 'lazy' });
+    djArt(img, { k: c.key || c.id, id: c.id, c: djArtOk(c.c), sp: djSpOk(c.sp) }, c.k === 'np');
     const main = Object.assign(document.createElement('div'), { className: 'djc-main' });
     const title = p_('djc-title', t);
     title.title = t;
@@ -3669,7 +3837,7 @@
       case 'replay': if (!need()) musSend('seek', { pos: 0, tc }); break;
       case 'pause': if (!need()) musSend(s.paused ? 'resume' : 'pause', { tc }); break;
       case 'resume': if (!need()) { if (s.paused) musSend('resume', { tc }); else djEphemeral('Já está tocando.'); } break;
-      case 'nowplaying': if (!need()) djEphemeral('', djCardEl({ k: 'np', ch: myVch, key: cur.k, id: cur.id, t: cur.t, a: cur.a, d: cur.d, by: cur.by })); break;
+      case 'nowplaying': if (!need()) djEphemeral('', djCardEl({ k: 'np', ch: myVch, key: cur.k, id: cur.id, t: cur.t, a: cur.a, d: cur.d, by: cur.by, c: cur.c, sp: cur.sp })); break;
       case 'queue': djEphemeral('', djQueueCard(Number(arg) || 1, myVch)); break;
       case 'move': {
         const ns = (arg.match(/\d+/g) || []).map(Number);
@@ -3780,7 +3948,7 @@
   $('djSeek').addEventListener('change', () => { musSend('seek', { pos: Number($('djSeek').value) }); $('djSeek').blur(); });
   $('djVol').addEventListener('input', () => { dj.vol = Number($('djVol').value); store('djvol', String(dj.vol)); if (dj.vol > 0 && dj.mute) { dj.mute = false; store('djmute', '0'); } djVolume(); renderDj(); });
   $('djMute').addEventListener('click', () => { dj.mute = !dj.mute; store('djmute', dj.mute ? '1' : '0'); djVolume(); renderDj(); });
-  $('djTap').addEventListener('click', () => { dj.loaded = ''; dj.blocked = false; djSync(); djCmd({ op: 'play' }); });
+  $('djTap').addEventListener('click', () => { dj.loaded = ''; dj.blocked = false; if (dj.ac) dj.ac.resume().catch(() => {}); if (dj.lac) dj.lac.resume().catch(() => {}); djSync(); djCmd({ op: 'play' }); });
 
   // ---------- manutenção periódica ----------
   setInterval(() => {
@@ -3796,6 +3964,7 @@
       if (withMe(e) && myId > e.id && (!e.vpc || e.vpc.connectionState !== 'connected') && now - e.vAt > 15000) voiceStart(e);
     }
     camCheck(now);
+    djCheck(now);
     if (dirConn && dirConn.open) {
       if (now - dirSeen > 20000) dirConn.close(); else dirConn.send({ t: 'ping' });
     } else if (!dirConn) joinDirectory();

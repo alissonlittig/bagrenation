@@ -1,4 +1,4 @@
-"""S-0037: Bagre DJ 1.8.1 no APP de verdade (Felipe, desktop oculto do Windows, volume mestre mudo) com 2 navegadores do
+"""S-0037 (S-2780: cartões no painel do DJ, #djFeed, desde a 1.8.2): Bagre DJ no APP de verdade (Felipe, desktop oculto do Windows, volume mestre mudo) com 2 navegadores do
 site publicado (Martins no PC, Cris no celular 390x844), os 3 no canal de voz de um servidor de teste.
 
 1) Versão original (E1 do S-0032): Felipe pede 10 músicas pelo nome com !p; mostra título, canal e duração do que tocou e
@@ -91,6 +91,8 @@ def main():
             c.click("#chanChat")
             print(f"ok: app {ver} (Felipe) e site (Martins, Cris 390) no canal de voz", flush=True)
 
+            a.click("#djBtn")  # S-2782: painel de música aberto no app (lá aparecem título e canal da música)
+            expect(a.locator("#djTitle")).to_be_visible()
             # 1) versão original: 10 músicas pelo nome, pedidas no APP
             for q in SONGS:
                 t0 = time.time()
@@ -104,7 +106,8 @@ def main():
                         snd = round(time.time() - t0, 1)
                         break
                     time.sleep(0.5)
-                info = a.evaluate("() => { const el = [...document.querySelectorAll('#chatLog .djc-np')].pop(); return el ? { t: el.querySelector('.djc-title').textContent, sub: el.querySelector('.djc-sub').textContent, d: el.querySelector('.djc-d').textContent } : null; }")
+                # S-2782: o canal (artista) aparece no painel de música (#djBy); o cartão .djc-np só abre com !np
+                info = a.evaluate("() => ({ sub: (document.getElementById('djBy') || {}).textContent || '', d: '' })")
                 d = dj(a)
                 r = {"pedido": q, "titulo": d["title"], "canal": (info or {}).get("sub", ""), "duracao": (info or {}).get("d", ""), "id": d["id"], "toca_s": took, "som_app_s": snd,
                      "igual_3": all(dj(x)["id"] == d["id"] for x in others)}
@@ -120,18 +123,20 @@ def main():
 
             # 2) comandos no app
             say(a, f"!p {BUNNY}")
-            for pg in A:
-                expect(pg.locator("#chatLog .djc-np.is-live")).to_contain_text("Big Buck Bunny", timeout=20000)
-            steps.append("!p no app: cartão Tocando agora nos 3")
+            for pg in A:  # S-2782: desde a 1.8.2 o cartão ao vivo abre com !np no painel de quem pede; o !p toca nos 3
+                pg.wait_for_function("() => BAGRENATION.dj().id === 'aqz-KE-bpKQ'", timeout=20000)
+            say(m, "!np")
+            expect(m.locator("#djFeed .djc-np.is-live")).to_contain_text("Big Buck Bunny", timeout=20000)
+            steps.append("!p no app: Big Buck Bunny toca nos 3; !np do Martins abre o cartão Tocando agora")
             say(m, f"/play {ZOO}")
             for pg in A:
-                expect(pg.locator("#chatLog .djc-add").last).to_contain_text("Na fila · #1", timeout=20000)
+                expect(pg.locator("#djFeed")).to_contain_text(re.compile(r"Na fila( · |\s*\()#1"), timeout=20000)
             a.evaluate("() => BAGRENATION.musSend('add', { items: [{ id: 'aqz-KE-bpKQ', t: 'Big Buck Bunny (2)', a: 'Blender', d: 635 }, { id: 'jNQXAC9IVRw', t: 'Me at the zoo (3)', a: 'jawed', d: 19 }] })")
             for pg in A:
                 pg.wait_for_function("() => BAGRENATION.dj().q.length === 4")
             steps.append("/play do Martins: cartão Na fila · #1 nos 3")
             say(a, "!q")
-            expect(a.locator("#chatLog .msg.ephem").last.locator(".djc-q .djc-ol li")).to_have_count(3)
+            expect(a.locator("#djFeed .dj-fi.has-djc").last.locator(".djc-q .djc-ol li")).to_have_count(3)
             steps.append("!q no app: fila (3) só para o Felipe")
             say(a, "!move 3 1")
             for pg in A:
@@ -142,7 +147,7 @@ def main():
                 pg.wait_for_function("() => { const t = BAGRENATION.dj().target; return t > 89 && t < 97; }")
             a.wait_for_function("() => { const d = BAGRENATION.dj(); return d.st === 1 && d.at > 88; }", timeout=20000)
             steps.append(f"!seek 1:30 da Cris: posição nos 3 e o som do app foi para {dj(a)['at']:.0f} s")
-            m.locator("#chatLog .djc-np.is-live .djc-play").click()
+            m.locator("#djFeed .djc-np.is-live .djc-play").click()
             for pg in A:
                 pg.wait_for_function("() => BAGRENATION.dj().paused === true")
             a.wait_for_function("() => BAGRENATION.dj().st === 2", timeout=15000)
@@ -151,10 +156,10 @@ def main():
                 pg.wait_for_function("() => BAGRENATION.dj().paused === false")
             steps.append("⏯ do cartão (Martins) pausou o app e os 2 sites; /resume do app voltou")
             say(a, "!lyrics numb linkin park")
-            expect(a.locator("#chatLog .msg.ephem").last.locator(".djc-lyr")).to_contain_text("tired", timeout=30000)
+            expect(a.locator("#djFeed .dj-fi.has-djc").last.locator(".djc-lyr")).to_contain_text("tired", timeout=30000)
             steps.append("!lyrics no app: letra de Numb (LRCLIB)")
             say(a, "!np")
-            expect(a.locator("#chatLog .msg.ephem").last.locator(".djc-np")).to_be_visible()
+            expect(a.locator("#djFeed .dj-fi.has-djc").last.locator(".djc-np")).to_be_attached()
             say(a, "!dc")
             stopped(A)
             expect(m.locator("#people li.is-bot")).to_have_count(0)
