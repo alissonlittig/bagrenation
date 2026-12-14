@@ -1464,3 +1464,72 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 18px; border: 0; bo
   .voice-col[data-cams="strip"] .cam { height: 72px; }
 }
 @media (prefers-reduced-motion: reduce) { .cam, .dock-cam.is-busy .ic { animation: none; } .cam { transition: none; } }
+
+/* ---------- S-2918 (1.9.7): servidores, como no Discord ----------
+   Trilho à esquerda da lateral: BAGRENATION no topo, os servidores criados, + para criar ou entrar com convite.
+   O aberto ganha a barra amarela à esquerda e a moldura magenta; passar o mouse acende em ciano. */
+.side { width: 380px; flex-direction: row; overflow: hidden; }
+.side-col { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
+@media (min-width: 961px) and (max-width: 1400px) { .side { width: 340px; } }
+.srv-rail { flex: none; width: 68px; display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 12px 0; overflow-y: auto; overflow-x: hidden;
+  background: repeating-linear-gradient(to bottom, #05030b 0 3px, #080513 3px 6px); border-right: var(--u) solid var(--line); scrollbar-width: none; }
+.srv-rail::-webkit-scrollbar { display: none; }
+.srv-list { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.srv-sep { flex: none; width: 30px; height: var(--u); background: var(--line); }
+.srv-btn { --fr: var(--fr-dark); position: relative; flex: none; display: grid; place-items: center; width: 50px; height: 50px; padding: 0;
+  border: calc(var(--u) * 2) solid transparent; border-image: var(--fr) 3 fill; background: none; color: var(--muted); cursor: pointer;
+  filter: drop-shadow(0 3px 0 #2a2160); transition: transform .08s steps(2); }
+.srv-btn:hover { --fr: var(--fr-dark-hi); color: var(--cyan); transform: translateY(-2px); }
+.srv-btn:active { transform: translateY(2px); filter: none; }
+.srv-btn[aria-current="page"] { --fr: var(--fr-dark-on); filter: drop-shadow(0 3px 0 #8c1478) drop-shadow(0 0 8px #ff2bd666); }
+.srv-btn::before { content: ""; position: absolute; left: -12px; top: 50%; width: 5px; height: 0; background: var(--yel); transform: translateY(-50%); transition: height .12s steps(3); }
+.srv-btn:hover::before { height: 14px; }
+.srv-btn[aria-current="page"]::before { height: 32px; box-shadow: 0 0 6px var(--yel); }
+.srv-btn .ic { width: 22px; height: 22px; }
+.srv-mark { width: 34px; height: 34px; }
+.srv-add { color: var(--ok); }
+.srv-add:hover { color: var(--ink); --fr: var(--fr-green); }
+.srv-face { --h: 260; position: relative; display: grid; place-items: center; width: 38px; height: 38px; overflow: hidden;
+  background: hsl(var(--h) 90% 60%); color: var(--ink); font: 400 12px/1 var(--pix); letter-spacing: -1px; text-transform: uppercase;
+  box-shadow: inset -3px -3px 0 #00000059, inset 3px 3px 0 #ffffff66; }
+.srv-face img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; image-rendering: pixelated; }
+.srv-face[data-home] { background: var(--panel-2); box-shadow: none; }
+.srv-face[data-home] svg { width: 26px; height: 26px; }
+.srv-face-sm { width: 28px; height: 28px; font-size: 9px; }
+.side-head .srv-face-sm { flex: none; }
+.srv-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-head .brand { min-width: 0; }
+.srv-leave { color: var(--muted); }
+/* criar / entrar */
+.srv-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 12px; }
+.srv-tab { min-height: 44px; padding: 0 8px; border: 0; border-bottom: var(--u) solid var(--line); background: none; color: var(--faint); font: 400 9px/1.3 var(--pix); text-transform: uppercase; cursor: pointer; }
+.srv-tab[aria-selected="true"] { color: var(--yel); border-bottom-color: var(--yel); background: linear-gradient(to top, #ffe60014, transparent); }
+.srv-tab:hover { color: var(--cyan); }
+.srv-form { display: grid; gap: 14px; }
+.srv-form[hidden] { display: none; }
+.srv-form .dlg-text { margin-bottom: 0; }
+.srv-edit { display: grid; grid-template-columns: auto 1fr; gap: 14px; align-items: end; }
+.srv-edit-name { min-width: 0; }
+.srv-pick { position: relative; display: grid; place-items: center; width: 76px; height: 76px; padding: 0; border: calc(var(--u) * 2) dashed var(--line); background: #05030b; cursor: pointer; }
+.srv-pick:hover { border-color: var(--cyan); }
+.srv-pick .srv-face { width: 60px; height: 60px; font-size: 16px; }
+.srv-pick-tag { position: absolute; right: -6px; bottom: -6px; padding: 3px 4px; background: var(--cyan); color: var(--ink); font: 400 7px/1 var(--pix); text-transform: uppercase; }
+/* membros e convite: estado do convite, revogar, nome/ícone e apagar */
+.adm-invstate { color: var(--faint); font-size: 20px; }
+.adm-invstate[data-on="1"] { color: var(--ok); }
+.adm-invstate[data-on="1"]::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 8px; background: var(--ok); box-shadow: 0 0 6px var(--ok); animation: blink 1.2s steps(1) infinite; }
+.adm-invbtns { display: flex; flex-wrap: wrap; gap: 8px; }
+.adm-invbtns .btn { flex: 1 1 180px; }
+.adm-srv .srv-edit { align-items: center; }
+/* tela de convite: atalhos para os outros servidores e criar o próprio */
+.lock-more { display: grid; gap: 8px; padding-top: 8px; border-top: var(--u) solid var(--line); }
+.lock-more > .label { text-align: center; }
+.lock-srvs { display: grid; gap: 6px; }
+.lock-srv { justify-content: flex-start; }
+.lock-srv .lbl { overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 960px) {
+  .side { width: min(94vw, 428px); }
+  .side[data-lado="dir"] { width: min(86vw, 360px); }
+  .side[data-lado="dir"] .srv-rail { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { .srv-btn, .srv-btn::before { transition: none; } .adm-invstate[data-on="1"]::before { animation: none; } }

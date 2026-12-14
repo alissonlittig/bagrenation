@@ -42,6 +42,18 @@ const ST = ['on', 'idle', 'off'];       // off = invisível (para os outros, igu
 const FIXED = { chat: 'text', voz: 'voice' }; // canais de sempre: renomeia, não apaga
 const MAX_CHANS = 30;
 const RTC_ID = /^[a-z0-9-]{3,80}$/;
+// S-2918 (1.9.7): servidores privados que qualquer pessoa cria. Id aleatório 'p-' + 16 (gerado no aparelho de quem cria);
+// o 1º 'me' com { mk: { name, icon } } num objeto sem dono vira o dono. Sempre fechados e estritos (arquivos e voz só com sessão).
+const PRIV = /^p-[a-z0-9]{16}$/;
+const ICON = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+const MAX_ICON = 60000;                 // ícone do servidor: imagem pequena (o app reduz para 96x96) guardada como texto
+function metaClean(m) { // { name, icon } vindo do cliente: nome 1-32 caracteres; ícone opcional (data URL pequeno)
+  if (!m || typeof m !== 'object') return null;
+  const name = clean(m.name, 32);
+  if (!name) return null;
+  const icon = typeof m.icon === 'string' && m.icon.length <= MAX_ICON && ICON.test(m.icon) ? m.icon : '';
+  return { name, icon };
+}
 const MAX_SIG = 32000;                  // oferta/resposta (SDP) cabem folgados; acima disso não é sinalização
 const STUN = { urls: 'stun:stun.cloudflare.com:3478' };
 const YT_ID = /^[A-Za-z0-9_-]{11}$/;
@@ -184,6 +196,8 @@ export class Server {
     if (this.srv === undefined) this.srv = (this.sql.exec("SELECT v FROM kv WHERE k = 'srv'").toArray()[0] || {}).v || '';
     return this.srv === 'demo' || (this.srv.startsWith('teste-') && !this.srv.startsWith('teste-fech-'));
   }
+  priv() { this.open(); return PRIV.test(this.srv); } // S-2918: servidor criado por alguém (open() carrega this.srv)
+  srvMeta() { try { return JSON.parse(this.kv('meta') || 'null'); } catch { return null; } }
   kv(k, v) {
     if (v === undefined) return (this.sql.exec('SELECT v FROM kv WHERE k = ?', k).toArray()[0] || {}).v;
     this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', k, v);
@@ -209,12 +223,12 @@ export class Server {
     const p = new URL(req.url).searchParams;
     const u = p.get('u') || '', t = p.get('t') || '';
     if (this.open()) return u || 'aberto';
-    if (this.kv('strict') !== '1' && !this.srv.startsWith('teste-fech-')) return u || 'aberto'; // etapa 1: só o chat fechado (app antigo segue com voz e arquivos até atualizar)
+    if (this.kv('strict') !== '1' && !this.srv.startsWith('teste-fech-') && !this.priv()) return u || 'aberto'; // etapa 1: só o chat fechado (app antigo segue com voz e arquivos até atualizar)
     if (!/^[a-f0-9]{16}$/.test(u) || !/^[a-f0-9]{40}$/.test(t) || !this.allowed(u)) return '';
     return (await this.tok(u)) === t ? u : '';
   }
   static newInvite() { return [...crypto.getRandomValues(new Uint8Array(43))].map((b) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'[b & 63]).join(''); }
-  async invite() { const tok = Server.newInvite(); this.kv('inv', await Server.sha(`inv:${tok}`)); return tok; }
+  async invite() { const tok = Server.newInvite(); this.kv('inv', await Server.sha(`inv:${tok}`)); this.kv('invn', '0'); return tok; }
   async invOk(inv) { const h = this.kv('inv'); return !!h && typeof inv === 'string' && /^[A-Za-z0-9_-]{20,80}$/.test(inv) && (await Server.sha(`inv:${inv}`)) === h; }
   kickUid(uid, why) { // derruba todas as conexões dessa pessoa (chat e voz) na hora
     for (const ws of this.ctx.getWebSockets()) {
@@ -240,14 +254,48 @@ export class Server {
     const no = (text) => ws.send(JSON.stringify({ t: 'err', text }));
     if (!att.uid || !this.owners().includes(att.uid)) return no('Só o dono do servidor mexe nisso.');
     if (d.op === 'invite') { const tok = await this.invite(); ws.send(JSON.stringify({ t: 'adminv', tok })); }
-    else if ((d.op === 'kick' || d.op === 'unban') && /^[a-f0-9]{16}$/.test(d.uid || '')) {
+    else if (d.op === 'revoke') this.sql.exec("DELETE FROM kv WHERE k IN ('inv', 'invn')"); // S-2918: o link para de valer e nenhum fica no lugar
+    else if (d.op === 'meta') { // S-2918: nome e ícone do servidor (só nos criados; o BAGRENATION fica como é)
+      const m = this.priv() && metaClean(d.meta);
+      if (!m) return no(this.priv() ? 'Dê um nome ao servidor.' : 'Este servidor não muda de nome.');
+      this.kv('meta', JSON.stringify(m));
+      this.broadcast({ t: 'meta', meta: m });
+      return;
+    } else if (d.op === 'delete') { // S-2918: apagar o servidor criado: tudo some e todos saem; o endereço não volta a abrir
+      if (!this.priv()) return no('Este servidor não pode ser apagado.');
+      this.kv('gone', String(Date.now()));
+      for (const w of this.ctx.getWebSockets()) {
+        const a = w.deserializeAttachment() || {};
+        try { if (typeof a.rtc !== 'string') w.send(JSON.stringify({ t: 'locked', why: 'gone' })); } catch { /* fechando */ }
+        try { w.serializeAttachment({ ...a, ok: false, closed: true }); w.close(4410, 'apagado'); } catch { /* já fechou */ }
+      }
+      this.ctx.storage.transactionSync(() => {
+        for (const t of ['msgs', 'media', 'chunks', 'members', 'music', 'spq', 'musseen', 'vcall', 'gate']) this.sql.exec(`DELETE FROM ${t}`);
+        this.sql.exec("DELETE FROM chans WHERE id NOT IN ('chat', 'voz')");
+        this.sql.exec("DELETE FROM kv WHERE k IN ('inv', 'invn', 'meta')");
+      });
+      return;
+    } else if ((d.op === 'kick' || d.op === 'unban') && /^[a-f0-9]{16}$/.test(d.uid || '')) {
       if (this.owners().includes(d.uid)) return no('O dono não pode ser expulso.');
       const name = (this.sql.exec('SELECT name FROM members WHERE uid = ?', d.uid).toArray()[0] || {}).name || '';
       this.sql.exec('INSERT INTO gate (uid, ok, ban, name, ts) VALUES (?, 0, ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET ok = 0, ban = excluded.ban',
         d.uid, d.op === 'kick' ? 1 : 0, name, Date.now());
       if (d.op === 'kick') this.kickUid(d.uid, 'ban');
     } else if (d.op !== 'list') return;
-    ws.send(JSON.stringify({ t: 'admlist', list: this.admList(), inv: !!this.kv('inv') }));
+    ws.send(JSON.stringify({ t: 'admlist', list: this.admList(), inv: !!this.kv('inv'), uses: Number(this.kv('invn') || 0), priv: this.priv() }));
+  }
+  leave(ws, att) { // S-2918: membro sai de um servidor criado (o dono apaga em vez de sair); para voltar, precisa de convite
+    if (!att.uid || !this.priv() || this.owners().includes(att.uid)) return;
+    this.sql.exec('DELETE FROM gate WHERE uid = ?', att.uid);
+    for (const w of this.ctx.getWebSockets()) {
+      const a = w.deserializeAttachment() || {};
+      if (a.uid !== att.uid) continue;
+      try { if (typeof a.rtc !== 'string') w.send(JSON.stringify({ t: 'left' })); } catch { /* fechando */ }
+      try { w.serializeAttachment({ ...a, ok: false, closed: true }); w.close(4000, 'saiu'); } catch { /* já fechou */ }
+    }
+    this.shown.delete(att.uid);
+    this.broadcast({ t: 'members', list: this.members() });
+    this.vcUpdate();
   }
   async admHttp(req) { // POST /adm (Authorization: Bearer <ADMIN_KEY>): { op:'setup', owners, allow, ban } · { op:'invite' } · { op:'list' }
     const key = this.env.ADMIN_KEY;
@@ -518,6 +566,7 @@ export class Server {
     }
     if (d.t === 'hist') { const ch = this.textChan(d.ch); if (ch) ws.send(JSON.stringify({ t: 'hist', ch, list: this.history(null, ch) })); return; }
     if (d.t === 'adm') return this.adm(ws, att, d);
+    if (d.t === 'leave') return this.leave(ws, att);
     if (d.t === 'chan') return this.chan(ws, att, d, now);
     if (d.t === 'typing') { // nada é gravado: só repassa, no máximo 1 a cada 2 s por conexão
       const ch = this.textChan(d.ch);
@@ -1274,12 +1323,16 @@ export class Server {
       try { ws.send(JSON.stringify({ t: 'locked', why })); ws.serializeAttachment({ ...att, closed: true }); ws.close(4401, 'convite'); } catch { /* já fechou */ }
     };
     if (!this.open()) {
+      if (this.priv() && this.kv('gone')) return lock('gone'); // S-2918: servidor apagado pelo dono
       const g = this.sql.exec('SELECT ok, ban FROM gate WHERE uid = ?', uid).toArray()[0];
       if (g && g.ban) return lock('ban');
       if (!(g && g.ok === 1)) {
         const boot = this.srv.startsWith('teste-fech-') && !this.owners().length; // teste do portão: o 1º vira dono
+        const mk = this.priv() && !this.owners().length && metaClean(d.mk); // S-2918: criar servidor = 1º 'me' com nome, objeto sem dono
         if (boot) this.kv('owners', JSON.stringify([uid]));
+        else if (mk) { this.kv('owners', JSON.stringify([uid])); this.kv('strict', '1'); this.kv('meta', JSON.stringify(mk)); this.kv('made', String(now0)); }
         else if (!(await this.invOk(d.inv))) return lock(d.inv ? 'bad' : 'need');
+        else this.kv('invn', String(Number(this.kv('invn') || 0) + 1));
         this.sql.exec('INSERT INTO gate (uid, ok, ban, name, dev, place, ts, last) VALUES (?, 1, 0, ?, ?, ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET ok = 1, name = excluded.name, dev = excluded.dev, place = excluded.place, last = excluded.last',
           uid, clean(d.name, 24), dev, att.place || '', now0, now0);
       } else this.sql.exec('UPDATE gate SET dev = ?, place = ?, last = ? WHERE uid = ?', dev, att.place || '', now0, uid);
@@ -1293,7 +1346,7 @@ export class Server {
     if (typeof d.bio === 'string') this.sql.exec('UPDATE members SET bio = ? WHERE uid = ?', bioClean(d.bio), uid); // só quem mandou a bio mexe nela (cliente antigo não apaga)
     if (first) { // S-0065: o que antes saía ao conectar agora sai só aqui, depois do portão
       ws.send(JSON.stringify({ t: 'you', uid }));
-      ws.send(JSON.stringify({ t: 'ok', mt: await this.tok(uid), owner: this.owners().includes(uid), demo: this.srv === 'demo' }));
+      ws.send(JSON.stringify({ t: 'ok', mt: await this.tok(uid), owner: this.owners().includes(uid), demo: this.srv === 'demo', priv: this.priv(), meta: this.srvMeta() }));
       ws.send(JSON.stringify({ t: 'hist', list: this.history() }));
       ws.send(JSON.stringify({ t: 'members', list: this.members() }));
       ws.send(JSON.stringify({ t: 'chans', list: this.chans() }));

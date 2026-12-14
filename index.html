@@ -28,7 +28,7 @@
 <meta name="apple-mobile-web-app-title" content="BAGRENATION">
 <link rel="preload" href="fonts/press-start-2p-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/vt323-latin.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css?v=2777">
+<link rel="stylesheet" href="style.css?v=2918">
 </head>
 <body>
 
@@ -94,10 +94,18 @@
 <div id="room" class="room" data-view="chat">
   <div id="panelScrim" class="side-scrim" hidden></div>
   <aside id="panel" class="side" aria-label="Canais e pessoas">
+    <!-- S-2918: servidores, como no Discord (o BAGRENATION no topo, os criados embaixo, + cria ou entra com convite) -->
+    <nav id="srvRail" class="srv-rail" aria-label="Servidores">
+      <button class="srv-btn srv-home" type="button" data-srv="bagrenation" title="BAGRENATION" aria-label="BAGRENATION"><svg class="srv-mark" viewBox="0 0 16 16" aria-hidden="true"><use href="#mark"/></svg></button>
+      <i class="srv-sep" aria-hidden="true"></i>
+      <div id="srvList" class="srv-list"></div>
+      <button id="srvAdd" class="srv-btn srv-add" type="button" title="Criar ou entrar num servidor" aria-label="Criar ou entrar num servidor"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
+    </nav>
+    <div class="side-col">
     <div class="side-head">
       <span class="brand brand-sm">
-        <svg class="brand-mark" viewBox="0 0 16 16" aria-hidden="true"><use href="#mark"/></svg>
-        <span>BAGRENATION</span>
+        <span id="srvMark" class="srv-mini" aria-hidden="true"><svg class="brand-mark" viewBox="0 0 16 16"><use href="#mark"/></svg></span>
+        <span id="srvTitle" class="srv-title">BAGRENATION</span>
       </span>
       <button class="icon-btn js-sfx" type="button" aria-pressed="false" title="Sons 8-bit">
         <svg class="ic" aria-hidden="true"><use href="#i-mute"/></svg>
@@ -139,6 +147,7 @@
 
     <div class="side-section side-online" aria-label="Membros">
       <button id="admBtn" class="btn btn-cyan btn-block adm-btn" type="button" hidden>Membros e convite</button>
+      <button id="srvLeave" class="btn btn-quiet btn-block adm-btn srv-leave" type="button" hidden>Sair do servidor</button>
       <h2 class="label">Online <span id="peopleCountSide">1</span></h2>
       <ul id="online" class="people people-online" aria-label="Online"></ul>
       <h2 class="label" id="idleHead" hidden>Ausente <span id="idleCount">0</span></h2>
@@ -169,6 +178,7 @@
       </div>
       <button id="sideMic" class="icon-btn me-btn" type="button" aria-pressed="false" aria-label="Silenciar microfone"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg></button>
       <button id="sideDeaf" class="icon-btn me-btn" type="button" aria-pressed="false" aria-label="Desligar o som da sala"><svg class="ic" aria-hidden="true"><use href="#i-headset"/></svg></button>
+    </div>
     </div>
   </aside>
 
@@ -621,6 +631,11 @@
     <p id="lockText">Só entra quem recebeu o link de convite. Recebeu? Abra o link ou cole ele aqui.</p>
     <input id="lockInput" class="field" type="text" autocomplete="off" spellcheck="false" placeholder="Link ou código do convite">
     <button id="lockGo" class="btn btn-primary btn-lg btn-block" type="submit"><span class="lbl">Entrar</span></button>
+    <div class="lock-more">
+      <span id="lockOr" class="label">Ou</span>
+      <div id="lockSrvs" class="lock-srvs"></div>
+      <button id="lockCreate" class="btn btn-cyan btn-block" type="button"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span class="lbl">Criar o meu servidor</span></button>
+    </div>
   </form>
 </div>
 
@@ -634,11 +649,57 @@
     <section class="adm-inv">
       <h3>Convite</h3>
       <p class="muted">Quem tem o link entra. Gerar um novo faz o antigo parar de valer (quem já entrou continua).</p>
+      <p id="admInvState" class="adm-invstate" data-on="0">Nenhum convite valendo</p>
       <div id="admInvBox" class="adm-invbox" hidden><input id="admInvLink" class="field" type="text" readonly><button id="admInvCopy" class="btn btn-cyan" type="button">Copiar</button></div>
-      <button id="admInvNew" class="btn btn-primary btn-block" type="button">Gerar novo convite</button>
+      <div class="adm-invbtns">
+        <button id="admInvNew" class="btn btn-primary" type="button">Gerar novo convite</button>
+        <button id="admInvOff" class="btn btn-quiet" type="button" hidden>Revogar convite</button>
+      </div>
+    </section>
+    <section id="admSrv" class="adm-inv adm-srv" hidden>
+      <h3>Servidor</h3>
+      <div class="srv-edit">
+        <button id="admIcon" class="srv-pick" type="button" aria-label="Trocar o ícone do servidor"><span class="srv-face"></span></button>
+        <input id="admName" class="field" type="text" maxlength="32" autocomplete="off" spellcheck="false" aria-label="Nome do servidor">
+      </div>
+      <div class="adm-invbtns">
+        <button id="admSave" class="btn btn-cyan" type="button">Salvar nome e ícone</button>
+        <button id="admDelete" class="btn btn-danger" type="button">Apagar servidor</button>
+      </div>
     </section>
     <div class="dlg-actions"><button class="btn btn-quiet" type="submit" value="no">Fechar</button></div>
   </form>
+</dialog>
+
+<!-- S-2918: criar servidor ou entrar com convite -->
+<dialog id="srvDlg" class="dlg srv-dlg" aria-labelledby="srvDlgTitle">
+  <div class="dlg-body">
+    <div class="dlg-head">
+      <h2 id="srvDlgTitle">Novo servidor</h2>
+      <button class="icon-btn js-close" type="button" aria-label="Fechar"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="srv-tabs" role="tablist">
+      <button id="srvTabNew" class="srv-tab" type="button" role="tab" aria-selected="true" aria-controls="srvNewForm">Criar</button>
+      <button id="srvTabJoin" class="srv-tab" type="button" role="tab" aria-selected="false" aria-controls="srvJoinForm">Entrar com convite</button>
+    </div>
+    <form id="srvNewForm" class="srv-form" novalidate>
+      <p class="dlg-text">O servidor é só seu e de quem você convidar. Tem canais de texto e voz, tela, câmera e o Bagre DJ.</p>
+      <div class="srv-edit">
+        <button id="srvIcon" class="srv-pick" type="button" aria-label="Escolher ícone (opcional)"><span class="srv-face"></span><span class="srv-pick-tag">ícone</span></button>
+        <div class="srv-edit-name">
+          <label class="field-label" for="srvName">Nome do servidor</label>
+          <input id="srvName" class="field" type="text" maxlength="32" autocomplete="off" spellcheck="false" placeholder="Ex.: Os Bagres do Fim de Semana">
+        </div>
+      </div>
+      <button class="btn btn-primary btn-lg btn-block" type="submit"><span class="lbl">Criar servidor</span><svg class="ic" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+    </form>
+    <form id="srvJoinForm" class="srv-form" novalidate hidden>
+      <p class="dlg-text">Cole o link (ou o código) que o dono do servidor te mandou.</p>
+      <input id="srvJoinInput" class="field" type="text" autocomplete="off" spellcheck="false" placeholder="Link ou código do convite">
+      <button class="btn btn-primary btn-lg btn-block" type="submit"><span class="lbl">Entrar</span><svg class="ic" aria-hidden="true"><use href="#i-enter"/></svg></button>
+    </form>
+    <input id="srvIconFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+  </div>
 </dialog>
 
 <!-- Moldes de cada pessoa: linha da lista e cartão do canal de voz -->
@@ -706,6 +767,6 @@
 </template>
 
 <noscript><p class="noscript">O BAGRENATION precisa de JavaScript para conectar as pessoas da sala.</p></noscript>
-<script src="app.js?v=2777" defer></script>
+<script src="app.js?v=2918" defer></script>
 </body>
 </html>

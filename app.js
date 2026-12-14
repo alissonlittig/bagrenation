@@ -18,12 +18,48 @@
   const $ = (id) => document.getElementById(id);
   const ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789'; // sem 0/o, 1/l/i
   // Servidor único e permanente. ?servidor=nome abre outro (os testes usam isso para não entrar no de verdade).
+  // S-2918 (1.9.7): vários servidores, como no Discord. O BAGRENATION é o de sempre; os outros (id 'p-' + 16) qualquer um cria,
+  // são privados e só entram por convite. A lista fica neste aparelho ('servers'); o último aberto volta ao abrir ('srv').
+  const HOME = 'bagrenation';
+  const SRV_ID = /^p-[a-z0-9]{16}$/;
+  const iconOk = (v) => (typeof v === 'string' && v.length <= 60000 && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(v) ? v : '');
+  function srvList() {
+    let l = [];
+    try { l = JSON.parse(store('servers') || '[]'); } catch { l = []; }
+    return (Array.isArray(l) ? l : []).filter((s) => s && SRV_ID.test(s.id)).map((s) => ({ id: s.id, name: clean(s.name, 32) || 'Servidor', icon: iconOk(s.icon) }));
+  }
+  function srvPut(s) { // acrescenta ou atualiza um servidor da lista (nome e ícone que o servidor mandou)
+    const l = srvList();
+    const i = l.findIndex((x) => x.id === s.id);
+    const it = { id: s.id, name: clean(s.name, 32) || (i >= 0 ? l[i].name : 'Servidor'), icon: s.icon === undefined && i >= 0 ? l[i].icon : iconOk(s.icon) };
+    if (i >= 0) l[i] = it; else l.push(it);
+    store('servers', JSON.stringify(l.slice(0, 60)));
+  }
+  function srvDrop(id) { store('servers', JSON.stringify(srvList().filter((s) => s.id !== id))); if (store('srv') === id) store('srv', HOME); }
+  const invKey = (s) => (SRV_ID.test(s) ? `inv:${s}` : 'inv'); // convite guardado até entrar, por servidor
+  // S-0065: servidor fechado. O convite chega no link (#convite=<token>[&s=<servidor>]) ou colado (link ou código '<servidor>.<token>').
+  function invParse(v) {
+    const t = String(v || '').trim();
+    const m = t.match(/convite=([A-Za-z0-9_-]{40,80})/) || t.match(/^(?:(p-[a-z0-9]{16})\.)?([A-Za-z0-9_-]{40,80})$/);
+    if (!m) return { tok: '', srv: '' };
+    if (m.length === 3) return { tok: m[2], srv: m[1] || '' };
+    const s = t.match(/[#&?]s=(p-[a-z0-9]{16})(?![a-z0-9])/);
+    return { tok: m[1], srv: s ? s[1] : '' };
+  }
+  const invFrom = (v) => invParse(v).tok;
+  const hashInv = invParse(location.hash);
+  if (hashInv.tok) {
+    store(invKey(hashInv.srv), hashInv.tok);
+    if (hashInv.srv) srvPut({ id: hashInv.srv, name: 'Convite novo' });
+    store('srv', hashInv.srv || HOME);
+    history.replaceState(null, '', location.pathname + location.search);
+  }
   const asked = new URLSearchParams(location.search).get('servidor') || '';
-  const SERVER = /^[a-z0-9-]{1,40}$/.test(asked) ? asked : 'bagrenation';
+  const lastSrv = store('srv') || '';
+  const SERVER = /^[a-z0-9-]{1,40}$/.test(asked) ? asked : SRV_ID.test(lastSrv) && srvList().some((s) => s.id === lastSrv) ? lastSrv : HOME;
+  const PRIV = SRV_ID.test(SERVER);
+  const INV = invKey(SERVER);
   const CHAT = `https://bagrenation-chat.alissondelittig.workers.dev/s/${SERVER}`;
-  // S-0065: servidor fechado. O convite chega no link (#convite=<token>) ou colado na tela de entrar; fica guardado só até entrar.
-  const invFrom = (v) => { const t = String(v || '').trim(); const m = t.match(/convite=([A-Za-z0-9_-]{40,80})/) || t.match(/^([A-Za-z0-9_-]{40,80})$/); return m ? m[1] : ''; };
-  if (invFrom(location.hash)) { store('inv', invFrom(location.hash)); history.replaceState(null, '', location.pathname + location.search); }
   // Qualidade da transmissão (S-1363): resolução 720p / 1080p / fonte (sem reduzir) e 30 / 60 fps. Padrão 720p30.
   // Escolha antiga (até a 1.2.0) é convertida: 1440p60 vira fonte a 60 fps.
   const RES = { 720: { w: 1280, h: 720 }, 1080: { w: 1920, h: 1080 }, src: null };
@@ -78,6 +114,10 @@
   const isUp = (a) => /^u-[a-z2-7]{20}$/.test(a || ''); // imagem enviada pela pessoa (S-1397): u-<id da mídia no Worker>
   const avOk = (a) => (AVATARS.includes(a) || isUp(a) ? a : a ? 'bagre' : ''); // avatar que não existe mais volta para o bagre clássico
   let myAv = avOk(store('avatar'));
+  // S-2918: a foto enviada mora no servidor onde foi enviada ('avsrv'); nos outros vai uma cópia ('avmap': servidor -> u-<id>)
+  const avMap = () => { try { const m = JSON.parse(store('avmap') || '{}'); return m && typeof m === 'object' ? m : {}; } catch { return {}; } };
+  const avHome = () => store('avsrv') || HOME;
+  if (isUp(myAv) && avHome() !== SERVER) myAv = isUp(avMap()[SERVER]) ? avMap()[SERVER] : myAv;
   // Identidade (S-1357): chave aleatória deste aparelho (só fica aqui); o servidor do chat guarda o hash dela (uid),
   // que é o que os outros veem. Com ela dá para editar e apagar as próprias mensagens. Site e app são aparelhos diferentes.
   let myKey = store('key');
@@ -1621,7 +1661,7 @@
   }
   function sendMe() { // quem sou eu e como quero aparecer (só depois de ter nome)
     if (chatOpen() && store('name')) chat.ws.send(JSON.stringify({ t: 'me', key: myKey, name: myName, av: myAv, st: myStatus(), ...(store('bio') !== null ? { bio: store('bio') } : {}),
-      ...(store('inv') ? { inv: store('inv') } : {}), ...(DESK ? { dev: 'App de PC (Windows)' } : MOB ? { dev: 'App Android' } : {}) })); // S-0065
+      ...(store(INV) ? { inv: store(INV) } : {}), ...(PRIV && store(`mk:${SERVER}`) ? { mk: mkGet() } : {}), ...(DESK ? { dev: 'App de PC (Windows)' } : MOB ? { dev: 'App Android' } : {}) })); // S-0065
     vcSend();
   }
   // ---------- tempo de chamada (S-0059, como no Discord) ----------
@@ -1754,11 +1794,13 @@
     $('chatState').textContent = chatOpen() ? (chat.loading ? 'carregando…' : '') : chat.list.length ? 'reconectando…' : 'conectando…';
   }
   function onChat(d) {
-    if (d.t === 'hi') { if (d.gate && !store('name') && !store('inv')) lockShow('need'); return; } // S-0065: servidor fechado, sem convite
+    if (d.t === 'hi') { if (d.gate && !store('name') && !store(INV) && !(PRIV && store(`mk:${SERVER}`))) lockShow('need'); return; } // S-0065: servidor fechado, sem convite
     if (d.t === 'ok' && /^[a-f0-9]{40}$/.test(d.mt || '')) { onOk(d); return; }
     if (d.t === 'locked' || d.t === 'kicked') { lockShow(d.t === 'kicked' ? 'ban' : String(d.why || 'need')); return; }
     if (d.t === 'adminv' && /^[A-Za-z0-9_-]{40,80}$/.test(d.tok || '')) { admInv(d.tok); return; }
-    if (d.t === 'admlist' && Array.isArray(d.list)) { admRender(d.list); return; }
+    if (d.t === 'admlist' && Array.isArray(d.list)) { admRender(d.list, d); return; }
+    if (d.t === 'meta') { srvOnMeta(d.meta); return; } // S-2918: o dono mudou nome ou ícone
+    if (d.t === 'left') { srvDrop(SERVER); srvGo(HOME); return; } // S-2918: saí deste servidor
     if (d.t === 'hist' && Array.isArray(d.list)) {
       if ((d.ch || 'chat') !== textCh) return; // histórico de outro canal (o do #chat chega sozinho ao conectar)
       chat.loading = false;
@@ -4193,6 +4235,8 @@
       if (!r) return;
       myAv = `u-${r.id}`;
       store('avatar', myAv);
+      store('avsrv', SERVER); store('avmap', '{}'); // S-2918: foto nova; as cópias dos outros servidores são refeitas
+      avKeep(blob);
       sendMe();
       $('cropBox').hidden = true;
       $('avatarDlg').close();
@@ -4617,9 +4661,12 @@
   const SITE = 'https://alissonlittig.github.io/bagrenation/';
   function onOk(d) {
     sess.ok = true; sess.mt = d.mt; sess.owner = d.owner === true; sess.locked = '';
-    try { localStorage.removeItem('bagrenation:inv'); } catch { /* sem armazenamento */ }
+    try { localStorage.removeItem(`bagrenation:${INV}`); localStorage.removeItem(`bagrenation:mk:${SERVER}`); } catch { /* sem armazenamento */ }
     $('lock').hidden = true;
     $('admBtn').hidden = !sess.owner;
+    $('srvLeave').hidden = !PRIV || sess.owner; // S-2918: membro de servidor criado pode sair (o dono apaga)
+    if (PRIV) srvOnMeta(d.meta);
+    avCarry();
     if (d.demo === true && !document.querySelector('.demo-bar')) document.body.append(Object.assign(document.createElement('div'), { className: 'demo-bar', textContent: 'Demonstração · tudo aqui é de exemplo' }));
     if (textCh !== 'chat' && chatOpen()) { chat.loading = true; chat.ws.send(JSON.stringify({ t: 'hist', ch: textCh })); }
     myFace(); renderPeople();
@@ -4631,20 +4678,26 @@
     if ($('nameDlg').open) $('nameDlg').close();
     for (const dl of document.querySelectorAll('dialog[open]')) dl.close();
     chat.list = []; members.clear(); renderChat(true); renderPeople();
-    $('admBtn').hidden = true;
-    const ban = why === 'ban';
-    $('lockTitle').textContent = ban ? 'Você saiu deste servidor' : 'BAGRENATION é um servidor fechado';
-    $('lockText').textContent = ban ? 'O dono do servidor tirou o seu acesso.'
-      : why === 'bad' ? 'Esse convite não vale mais. Peça um link novo para quem te convidou e cole aqui.'
-        : 'Só entra quem recebeu o link de convite. Recebeu? Abra o link ou cole ele aqui.';
-    $('lockInput').hidden = ban; $('lockGo').hidden = ban;
+    $('admBtn').hidden = true; $('srvLeave').hidden = true;
+    const name = srvCur().name;
+    if (PRIV) { srvDrop(SERVER); renderServers(); } // S-2918: servidor criado que não abre mais (sem convite, expulso, apagado) sai da lista
+    const ban = why === 'ban', gone = why === 'gone';
+    $('lockTitle').textContent = gone ? 'Este servidor foi apagado' : ban ? 'Você saiu deste servidor' : `${name} é um servidor fechado`;
+    $('lockText').textContent = gone ? 'O dono apagou o servidor. Ele saiu da sua lista.'
+      : ban ? 'O dono do servidor tirou o seu acesso.'
+        : why === 'bad' ? 'Esse convite não vale mais. Peça um link novo para quem te convidou e cole aqui.'
+          : 'Só entra quem recebeu o link de convite. Recebeu? Abra o link ou cole ele aqui.';
+    $('lockInput').hidden = ban || gone; $('lockGo').hidden = ban || gone; $('lockOr').hidden = ban || gone;
+    renderLockServers();
     $('lock').hidden = false;
   }
   $('lockForm').addEventListener('submit', (ev) => {
     ev.preventDefault();
-    const v = invFrom($('lockInput').value);
-    if (!v) { toast('Cole o link inteiro do convite (ou o código dele).'); $('lockInput').focus(); return; }
-    store('inv', v);
+    const iv = invParse($('lockInput').value);
+    if (!iv.tok) { toast('Cole o link inteiro do convite (ou o código dele).'); $('lockInput').focus(); return; }
+    if (iv.srv && iv.srv !== SERVER) { srvJoin(iv); return; } // S-2918: convite de outro servidor
+    store(INV, iv.tok);
+    if (PRIV) srvPut({ id: SERVER, name: srvCur().name });
     sess.locked = '';
     $('lock').hidden = true;
     $('lockInput').value = '';
@@ -4660,7 +4713,7 @@
     });
   }
   function admSend(o) { if (chatOpen()) chat.ws.send(JSON.stringify({ t: 'adm', ...o })); else toast('O chat está reconectando. Tente de novo em instantes.'); }
-  function admRender(list) {
+  function admRender(list, d = {}) {
     const ul = $('admList');
     ul.textContent = '';
     for (const m of list) {
@@ -4682,17 +4735,238 @@
       }
       ul.append(li);
     }
+    if (typeof d.inv === 'boolean') admInvState(d.inv, Number(d.uses) || 0);
   }
+  function admInvState(on, uses) { // S-2918: se há convite valendo e quantas vezes entraram com ele
+    $('admInvState').dataset.on = on ? '1' : '0';
+    $('admInvState').textContent = on ? `Convite valendo · ${uses === 1 ? 'usado 1 vez' : `usado ${uses} vezes`}` : 'Nenhum convite valendo';
+    $('admInvOff').hidden = !on;
+    if (!on) $('admInvBox').hidden = true;
+  }
+  const invLink = (tok) => (PRIV ? `${SITE}#convite=${tok}&s=${SERVER}` : `${SITE}#convite=${tok}`);
   function admInv(tok) {
-    $('admInvLink').value = `${SITE}#convite=${tok}`;
+    $('admInvLink').value = invLink(tok);
     $('admInvBox').hidden = false;
+    admInvState(true, 0);
     toast('Convite novo pronto. O link antigo parou de valer.');
   }
-  $('admBtn').addEventListener('click', () => { admSend({ op: 'list' }); $('admInvBox').hidden = true; $('admDlg').showModal(); });
+  $('admBtn').addEventListener('click', () => {
+    admSend({ op: 'list' });
+    $('admInvBox').hidden = true;
+    const cur = srvCur();
+    $('admTitle').textContent = PRIV ? cur.name : 'Membros';
+    $('admSrv').hidden = !PRIV;
+    if (PRIV) { $('admName').value = cur.name; admIcon = cur.icon; srvFace($('admIcon').querySelector('.srv-face'), cur); }
+    $('admDlg').showModal();
+  });
   twoStep($('admInvNew'), 'Gerar novo convite', 'Confirmar: o link antigo para de valer', () => admSend({ op: 'invite' }));
+  twoStep($('admInvOff'), 'Revogar convite', 'Confirmar: ninguém mais entra com ele', () => { admSend({ op: 'revoke' }); toast('Convite revogado. Ninguém mais entra com aquele link.'); });
   $('admInvCopy').addEventListener('click', () => {
     navigator.clipboard.writeText($('admInvLink').value).then(() => toast('Link do convite copiado.')).catch(() => { $('admInvLink').select(); toast('Selecionei o link: copie com Ctrl+C.'); });
   });
+
+  // ---------- foto de perfil em todos os servidores (S-2918) ----------
+  // Cada servidor guarda os próprios arquivos: a foto enviada num servidor não existe nos outros. O aparelho guarda uma
+  // cópia pequena da foto e, ao entrar num servidor onde ela não existe, envia a cópia lá (uma vez por servidor).
+  function avKeep(blob) { // guarda a foto (até 1 MB) para levar aos outros servidores
+    if (!blob || blob.size > 1024 * 1024) { store('avimg', ''); return; }
+    const f = new FileReader();
+    f.onload = () => store('avimg', String(f.result));
+    f.readAsDataURL(blob);
+  }
+  async function avCarry() {
+    const base = store('avatar');
+    if (!isUp(base) || !sess.mt) return;
+    try {
+      if (avHome() === SERVER) { // aqui está a original: guarda a cópia (fotos enviadas antes da 1.9.7 ainda não têm)
+        if (store('avimg')) return;
+        const r = await fetch(mediaUrl(base.slice(2)));
+        if (r.ok) avKeep(await r.blob());
+        return;
+      }
+      if (isUp(avMap()[SERVER])) return;
+      const m0 = String(store('avimg') || '').match(/^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$/);
+      if (!m0) return;
+      const bin = atob(m0[2]);
+      const buf = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+      const r = await fetch(`${CHAT}/up?av=1&${sq()}`, { method: 'POST', headers: { 'Content-Type': m0[1] }, body: buf });
+      const j = r.ok ? await r.json() : null;
+      if (!j || !/^[a-z2-7]{20}$/.test(j.id || '')) return;
+      const m = avMap();
+      m[SERVER] = `u-${j.id}`;
+      store('avmap', JSON.stringify(m));
+      myAv = m[SERVER];
+      sendMe(); myFace(); renderPeople(); broadcast(hello());
+    } catch { /* sem a foto neste servidor: fica a inicial do nome */ }
+  }
+
+  // ---------- servidores (S-2918): lista na lateral, criar, entrar com convite, trocar ----------
+  // Cada servidor é um objeto próprio no Worker (histórico, membros, canais, voz, DJ e convite separados). Trocar de
+  // servidor abre a página de novo nele: nada de um servidor fica na memória do outro.
+  let srvMeta = null;   // { name, icon } do servidor aberto (vem no 'ok' e no 'meta')
+  let newIcon = '', admIcon = '', iconFor = 'new';
+  let goArmed = '';     // em chamada: o 1º toque em outro servidor só avisa
+  function srvCur() {
+    if (!PRIV) return { id: SERVER, name: SERVER === HOME ? 'BAGRENATION' : SERVER, icon: '' };
+    const s = srvMeta || srvList().find((x) => x.id === SERVER) || { name: 'Servidor', icon: '' };
+    return { id: SERVER, name: s.name, icon: s.icon };
+  }
+  function srvHue(name) { let h = 0; for (const ch of String(name)) h = (h * 31 + ch.codePointAt(0)) % 360; return h; }
+  function srvFace(el, s) { // ícone enviado ou as iniciais do nome numa cor fixa
+    el.textContent = '';
+    el.style.setProperty('--h', String(srvHue(s.name || '?')));
+    if (s.icon) { el.dataset.ini = ''; el.append(Object.assign(document.createElement('img'), { src: s.icon, alt: '', draggable: false })); return; }
+    const w = String(s.name || '?').trim().split(/\s+/).filter(Boolean);
+    el.dataset.ini = '1';
+    el.textContent = ((w[0] ? [...w[0]][0] : '?') + (w[1] ? [...w[1]][0] : '')).toUpperCase();
+  }
+  function mkGet() { try { const m = JSON.parse(store(`mk:${SERVER}`) || 'null'); return m && typeof m.name === 'string' ? { name: clean(m.name, 32), icon: iconOk(m.icon) } : null; } catch { return null; } }
+  function srvOnMeta(m) {
+    if (!PRIV || !m || typeof m.name !== 'string') return;
+    srvMeta = { name: clean(m.name, 32) || 'Servidor', icon: iconOk(m.icon) };
+    srvPut({ id: SERVER, ...srvMeta });
+    renderServers();
+  }
+  function renderServers() {
+    const box = $('srvList');
+    box.textContent = '';
+    const list = srvList();
+    if (!PRIV && SERVER !== HOME) list.unshift({ id: SERVER, name: SERVER, icon: '' }); // servidor aberto pelo endereço (testes)
+    if (PRIV && !sess.locked && !list.some((s) => s.id === SERVER)) list.push(srvCur());
+    for (const s of list) {
+      const b = Object.assign(document.createElement('button'), { type: 'button', className: 'srv-btn', title: s.name });
+      b.dataset.srv = s.id;
+      b.setAttribute('aria-label', s.name);
+      const f = Object.assign(document.createElement('span'), { className: 'srv-face' });
+      srvFace(f, s.id === SERVER ? srvCur() : s);
+      b.append(f);
+      box.append(b);
+    }
+    for (const b of $('srvRail').querySelectorAll('.srv-btn[data-srv]')) {
+      if (b.dataset.srv === SERVER) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+    }
+    const cur = srvCur();
+    $('srvTitle').textContent = cur.name;
+    $('srvMark').hidden = !!PRIV;
+    let face = $('panel').querySelector('.side-head .srv-face');
+    if (PRIV) {
+      if (!face) { face = Object.assign(document.createElement('span'), { className: 'srv-face srv-face-sm' }); $('srvMark').after(face); }
+      srvFace(face, cur);
+    } else if (face) face.remove();
+    document.title = PRIV ? `${cur.name} · BAGRENATION` : 'BAGRENATION';
+  }
+  function renderLockServers() { // na tela de convite: atalhos para os outros servidores
+    const box = $('lockSrvs');
+    box.textContent = '';
+    const others = [{ id: HOME, name: 'BAGRENATION', icon: '' }, ...srvList()].filter((s) => s.id !== SERVER);
+    for (const s of others) {
+      const b = Object.assign(document.createElement('button'), { type: 'button', className: 'btn btn-quiet btn-block lock-srv' });
+      const f = Object.assign(document.createElement('span'), { className: 'srv-face srv-face-sm' });
+      if (s.id === HOME) { f.dataset.home = '1'; f.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><use href="#mark"/></svg>'; } else srvFace(f, s);
+      b.append(f, Object.assign(document.createElement('span'), { className: 'lbl', textContent: `Ir para ${s.name}` }));
+      b.addEventListener('click', () => srvGo(s.id, true));
+      box.append(b);
+    }
+  }
+  function srvGo(id, force) { // trocar de servidor: sai da chamada e abre a página de novo no outro
+    if (id === SERVER) { if (narrow()) togglePanel(false); return; }
+    if (inVoice && !force && goArmed !== id) {
+      goArmed = id;
+      toast('Você está numa chamada. Toque de novo para trocar de servidor (sai da chamada).', 4000);
+      setTimeout(() => { if (goArmed === id) goArmed = ''; }, 4000);
+      return;
+    }
+    store('srv', id);
+    leaveAll();
+    const u = new URL(location.href);
+    u.hash = '';
+    u.searchParams.set('servidor', id);
+    location.replace(u.href);
+  }
+  function srvJoin(iv) { // convite colado: guarda para aquele servidor e vai até ele
+    const target = iv.srv || HOME;
+    store(invKey(target), iv.tok);
+    if (iv.srv) srvPut({ id: iv.srv, name: 'Convite novo' });
+    if (target === SERVER) {
+      $('srvDlg').close();
+      sess.locked = ''; $('lock').hidden = true;
+      if (!chatOpen()) { chat.backoff = 0; chatConnect(); } else sendMe();
+      return;
+    }
+    srvGo(target, true);
+  }
+  function openSrvDlg(tab) {
+    const join = tab === 'join';
+    $('srvTabNew').setAttribute('aria-selected', String(!join));
+    $('srvTabJoin').setAttribute('aria-selected', String(join));
+    $('srvNewForm').hidden = join; $('srvJoinForm').hidden = !join;
+    $('srvDlgTitle').textContent = join ? 'Entrar num servidor' : 'Novo servidor';
+    if (!join) { $('srvName').value = ''; newIcon = ''; srvFace($('srvIcon').querySelector('.srv-face'), { name: '+', icon: '' }); }
+    else $('srvJoinInput').value = '';
+    if (!$('srvDlg').open) $('srvDlg').showModal();
+    if (window.matchMedia('(hover: hover)').matches) (join ? $('srvJoinInput') : $('srvName')).focus();
+  }
+  function shrinkIcon(file) { // ícone: recorte quadrado de 96x96 no centro, pequeno o bastante para ir como texto
+    return createImageBitmap(file).then((bmp) => {
+      const c = document.createElement('canvas');
+      c.width = c.height = 96;
+      const side = Math.min(bmp.width, bmp.height);
+      c.getContext('2d').drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, 96, 96);
+      for (const [type, q] of [['image/webp', 0.86], ['image/jpeg', 0.8], ['image/jpeg', 0.6]]) {
+        const url = c.toDataURL(type, q);
+        if (iconOk(url)) return url;
+      }
+      return '';
+    });
+  }
+  $('srvRail').addEventListener('click', (ev) => {
+    const b = ev.target.closest('.srv-btn');
+    if (!b) return;
+    if (b.id === 'srvAdd') { openSrvDlg('new'); return; }
+    if (b.dataset.srv) srvGo(b.dataset.srv);
+  });
+  $('srvTabNew').addEventListener('click', () => openSrvDlg('new'));
+  $('srvTabJoin').addEventListener('click', () => openSrvDlg('join'));
+  $('lockCreate').addEventListener('click', () => openSrvDlg('new'));
+  $('srvIcon').addEventListener('click', () => { iconFor = 'new'; $('srvIconFile').value = ''; $('srvIconFile').click(); });
+  $('admIcon').addEventListener('click', () => { iconFor = 'adm'; $('srvIconFile').value = ''; $('srvIconFile').click(); });
+  $('srvIconFile').addEventListener('change', () => {
+    const f = $('srvIconFile').files[0];
+    if (!f) return;
+    shrinkIcon(f).then((url) => {
+      if (!url) { toast('Não consegui usar essa imagem. Tente outra (PNG, JPG ou WEBP).'); return; }
+      if (iconFor === 'adm') { admIcon = url; srvFace($('admIcon').querySelector('.srv-face'), { name: $('admName').value, icon: url }); }
+      else { newIcon = url; srvFace($('srvIcon').querySelector('.srv-face'), { name: $('srvName').value || '+', icon: url }); }
+    }).catch(() => toast('Não consegui abrir essa imagem.'));
+  });
+  $('srvName').addEventListener('input', () => { if (!newIcon) srvFace($('srvIcon').querySelector('.srv-face'), { name: $('srvName').value || '+', icon: '' }); });
+  $('srvNewForm').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const name = clean($('srvName').value, 32);
+    if (!name) { toast('Dê um nome ao servidor.'); $('srvName').focus(); return; }
+    const a = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    const id = `p-${[...crypto.getRandomValues(new Uint8Array(16))].map((b) => a[b % 36]).join('')}`;
+    store(`mk:${id}`, JSON.stringify({ name, icon: newIcon }));
+    srvPut({ id, name, icon: newIcon });
+    $('srvDlg').close();
+    srvGo(id, true);
+  });
+  $('srvJoinForm').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const iv = invParse($('srvJoinInput').value);
+    if (!iv.tok) { toast('Cole o link inteiro do convite (ou o código dele).'); $('srvJoinInput').focus(); return; }
+    srvJoin(iv);
+  });
+  $('admSave').addEventListener('click', () => {
+    const name = clean($('admName').value, 32);
+    if (!name) { toast('Dê um nome ao servidor.'); $('admName').focus(); return; }
+    admSend({ op: 'meta', meta: { name, icon: admIcon } });
+    toast('Nome e ícone salvos.');
+  });
+  twoStep($('admDelete'), 'Apagar servidor', 'Confirmar: apaga tudo para todos', () => admSend({ op: 'delete' }));
+  twoStep($('srvLeave'), 'Sair do servidor', 'Confirmar: só volta com convite', () => { if (chatOpen()) chat.ws.send(JSON.stringify({ t: 'leave' })); });
+  renderServers();
 
   // ---------- app para PC (Tauri) ----------
   // Tecla global (push-to-talk e mutar valem com o jogo em foco), bandeja, abrir com o Windows,
