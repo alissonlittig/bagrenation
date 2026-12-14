@@ -4759,8 +4759,8 @@
     if (PRIV) { $('admName').value = cur.name; admIcon = cur.icon; srvFace($('admIcon').querySelector('.srv-face'), cur); }
     $('admDlg').showModal();
   });
-  twoStep($('admInvNew'), 'Gerar novo convite', 'Confirmar: o link antigo para de valer', () => admSend({ op: 'invite' }));
-  twoStep($('admInvOff'), 'Revogar convite', 'Confirmar: ninguém mais entra com ele', () => { admSend({ op: 'revoke' }); toast('Convite revogado. Ninguém mais entra com aquele link.'); });
+  twoStep($('admInvNew'), 'Gerar novo convite', 'Confirmar: trocar link', () => admSend({ op: 'invite' }));
+  twoStep($('admInvOff'), 'Revogar convite', 'Confirmar: revogar', () => { admSend({ op: 'revoke' }); toast('Convite revogado. Ninguém mais entra com aquele link.'); });
   $('admInvCopy').addEventListener('click', () => {
     navigator.clipboard.writeText($('admInvLink').value).then(() => toast('Link do convite copiado.')).catch(() => { $('admInvLink').select(); toast('Selecionei o link: copie com Ctrl+C.'); });
   });
