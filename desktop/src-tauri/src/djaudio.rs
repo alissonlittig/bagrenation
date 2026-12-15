@@ -2,8 +2,8 @@
 // num <audio> (sem player de vídeo). O yt-dlp não vem junto do app: no 1º uso o app baixa a release oficial
 // (github.com/yt-dlp/yt-dlp, yt-dlp_win.zip, a versão em pasta, que abre bem mais rápido que o .exe único) para a
 // pasta de dados do app, confere o SHA-256 contra o SHA2-256SUMS da mesma release e extrai com o tar.exe do Windows.
-// Se falhar (o YouTube mudou), baixa a release mais nova 1 vez e tenta de novo; se ainda falhar, a página cai no
-// player oficial. O endereço é preso ao IP deste PC: cada um resolve o seu; o servidor só guarda o id do vídeo.
+// Se falhar (o YouTube mudou), tenta de novo e baixa a release mais nova (no máximo a cada 30 min; S-2943); se ainda falhar, a página
+// pula a música. O endereço é preso ao IP deste PC: cada um resolve o seu; o servidor só guarda o id do vídeo.
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,7 +18,60 @@ const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW: nada de janela de conso
 const REL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/";
 const ZIP: &str = "yt-dlp_win.zip";
 static SETUP: Mutex<()> = Mutex::new(());
-static UPDATED: AtomicBool = AtomicBool::new(false);
+// S-2943 (1.9.8): antes era 1 atualização por sessão (AtomicBool). O app fica dias aberto na bandeja: quando o YouTube
+// mudava de novo, o yt-dlp velho errava toda música até alguém fechar o app. Agora: no máximo 1 busca de versão nova a
+// cada 30 min depois de um erro, e todo dia (SHA2-256SUMS com mais de 20 h) confere se saiu versão nova antes de tocar.
+static LAST_FRESH: Mutex<Option<Instant>> = Mutex::new(None);
+const FRESH_GAP: Duration = Duration::from_secs(30 * 60);
+const DAILY: Duration = Duration::from_secs(20 * 3600);
+static TRIED_DAILY: AtomicBool = AtomicBool::new(false);
+
+fn may_refresh() -> bool { // pode buscar versão nova agora? (marca a tentativa)
+    let mut g = LAST_FRESH.lock().unwrap_or_else(|e| e.into_inner());
+    if g.map_or(true, |t| t.elapsed() >= FRESH_GAP) { *g = Some(Instant::now()); true } else { false }
+}
+
+/// yt-dlp para usar agora: o atual; se a conferência diária venceu, busca a release mais nova antes (sem falhar por isso).
+fn exe_now(root: &Path) -> Result<PathBuf, String> {
+    let old = std::fs::metadata(root.join("SHA2-256SUMS")).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.elapsed().ok()).map_or(false, |a| a > DAILY);
+    if old && !TRIED_DAILY.swap(true, Relaxed) {
+        let r = ensure(root, true);
+        TRIED_DAILY.store(false, Relaxed);
+        if let Ok(e) = r { return Ok(e); }
+        let _ = filetime_touch(&root.join("SHA2-256SUMS")); // "já é o mais novo" ou sem rede: confere de novo amanhã
+    }
+    ensure(root, false)
+}
+
+fn filetime_touch(p: &Path) -> std::io::Result<()> {
+    let f = std::fs::OpenOptions::new().append(true).open(p)?;
+    f.set_modified(std::time::SystemTime::now())
+}
+
+// Erro passageiro do YouTube ("Sign in to confirm you're not a bot", 403, rede): vale tentar de novo em alguns segundos.
+// Medido no S-2943: o mesmo vídeo que deu "not a bot" baixou na tentativa seguinte.
+fn transient(e: &str) -> bool {
+    !(e.contains("Video unavailable") || e.contains("Private video") || e.contains("grande demais") || e.contains("id inválido") || e.contains("demorou demais"))
+}
+
+/// Baixa com até 3 tentativas (pausa de 2 s e 5 s) e, se ainda falhar, atualiza o yt-dlp (no máximo a cada 30 min) e tenta mais 1.
+fn fetch_retry(root: &Path, id: &str) -> Result<Vec<u8>, String> {
+    let exe = exe_now(root)?;
+    let mut last = String::new();
+    for (i, wait) in [0u64, 2, 5].iter().enumerate() {
+        if i > 0 { std::thread::sleep(Duration::from_secs(*wait)); }
+        match fetch(&exe, id) {
+            Ok(b) => return Ok(b),
+            Err(e) if !transient(&e) => return Err(e),
+            Err(e) => last = e,
+        }
+    }
+    if may_refresh() {
+        if let Ok(new) = ensure(root, true) { return fetch(&new, id); }
+    }
+    Err(last)
+}
 
 fn run(cmd: &mut Command, secs: u64) -> Result<String, String> {
     let mut child = cmd.creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -146,22 +199,7 @@ pub async fn dj_bytes(app: AppHandle, id: String) -> Result<tauri::ipc::Response
         return Err("id inválido".into());
     }
     let root = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("yt-dlp");
-    let bytes = tauri::async_runtime::spawn_blocking(move || {
-        let exe = ensure(&root, false)?;
-        match fetch(&exe, &id) {
-            Ok(b) => Ok(b),
-            Err(e) if e.contains("Video unavailable") || e.contains("Private video") || e.contains("grande demais") => Err(e),
-            Err(e) => {
-                if UPDATED.swap(true, Relaxed) {
-                    return Err(e);
-                }
-                match ensure(&root, true) {
-                    Ok(new) => fetch(&new, &id),
-                    Err(_) => Err(e),
-                }
-            }
-        }
-    })
+    let bytes = tauri::async_runtime::spawn_blocking(move || fetch_retry(&root, &id))
     .await
     .map_err(|e| e.to_string())??;
     Ok(tauri::ipc::Response::new(bytes))
@@ -179,7 +217,7 @@ pub async fn dj_audio(app: AppHandle, id: String) -> Result<String, String> {
             Ok(u) => Ok(u),
             Err(e) if e.contains("Video unavailable") || e.contains("Private video") => Err(e), // o vídeo é que não existe: atualizar não ajuda
             Err(e) => {
-                if UPDATED.swap(true, Relaxed) {
+                if !may_refresh() {
                     return Err(e);
                 }
                 match ensure(&root, true) {

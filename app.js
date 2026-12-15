@@ -691,17 +691,22 @@
     if (!video) { stream.getTracks().forEach((t) => t.stop()); return; }
     const surface = video.getSettings().displaySurface;
     let leak = false; // som do sistema com risco de levar a voz do BAGRENATION junto
-    if (audio && surface === 'monitor') {
-      if (DESK) {
-        try {
-          const pc = await startPcAudio();
-          stream.removeTrack(audio); audio.stop(); stream.addTrack(pc); audio = pc;
-        } catch (err) {
-          console.warn('BAGRENATION: som do PC sem a voz não abriu (Windows 10 2004+)', err);
-          leak = true;
-        }
-      } else if (!audio.getSettings().restrictOwnAudio) leak = true;
-    }
+    let pcWhole = false; // S-2943: janela sem o som dela: vai o som do PC todo (sem o BAGRENATION)
+    // S-2943 (1.9.8): o seletor do WebView2 158+ traz "Compartilhar áudio do sistema" (tela inteira) e "Compartilhar
+    // também o áudio do aplicativo" (janela) DESLIGADOS. Sem marcar, a captura vem sem trilha de áudio e, como o app só
+    // trocava a trilha quando ela existia, quem assistia não ouvia nada. No app de PC o som não depende mais do seletor:
+    // tela inteira sempre leva o som do PC sem o BAGRENATION (sysaudio.rs); janela sem o som dela também.
+    if (DESK && (surface === 'monitor' || (surface === 'window' && !audio))) {
+      try {
+        const pc = await startPcAudio();
+        if (audio) { stream.removeTrack(audio); audio.stop(); }
+        stream.addTrack(pc); audio = pc;
+        pcWhole = surface === 'window';
+      } catch (err) {
+        console.warn('BAGRENATION: som do PC sem a voz não abriu (Windows 10 2004+)', err);
+        leak = !!audio && surface === 'monitor';
+      }
+    } else if (audio && surface === 'monitor' && !audio.getSettings().restrictOwnAudio) leak = true;
     video.contentHint = $('hint').value;
     video.addEventListener('ended', () => { if (local && local.stream === stream) stopShare(); });
     if (audio) { audio.contentHint = 'music'; audio.enabled = !audioMuted; }
@@ -721,11 +726,12 @@
     renderQuality();
     if (leak) toast(DESK ? 'Este Windows não separa o som do BAGRENATION: quem assiste pode ouvir a própria voz. Atualize o Windows ou compartilhe a janela do jogo/vídeo.'
       : 'Para não vazar a voz do BAGRENATION na tela inteira, compartilhe pelo app para PC (ou escolha a janela/guia do vídeo).', 9000);
-    else if (!audio) {
+    else if (!audio) { // S-2943: o seletor do Chrome/Edge novo traz o som desligado; diz qual chave marcar
       toast(surface === 'window'
-        ? 'Sem áudio: este navegador não envia o som de janelas. Para ter som, use "Trocar tela" e escolha uma guia ou a tela inteira.'
-        : 'Sem áudio nesta transmissão. Para enviar som, use "Trocar tela" e marque "Compartilhar áudio" no seletor.', 8000);
-    } else if (surface === 'monitor') {
+        ? 'Sem áudio: no seletor, marque "Compartilhar também o áudio do aplicativo" (use "Trocar tela"), ou compartilhe pelo app para PC.'
+        : surface === 'browser' ? 'Sem áudio: no seletor, marque "Compartilhar também o áudio da guia" (use "Trocar tela").'
+          : 'Sem áudio: no seletor, marque "Compartilhar áudio do sistema" (use "Trocar tela"), ou compartilhe pelo app para PC.', 9000);
+    } else if (surface === 'monitor' || pcWhole) {
       toast('Enviando o som do computador todo (sem a voz do BAGRENATION).', 6000);
     }
   }
@@ -3055,6 +3061,14 @@
   window.BAGRENATION = {
     voiceStats: async () => (await Promise.all([...peers.values()].map(voiceStats))).filter(Boolean),
     // bytes de vídeo da tela enviados/recebidos por pessoa (teste de ponta a ponta)
+    // S-2943: a trilha de som da minha tela (o que vai) e o som das telas que chegam (trilha, elemento, bytes)
+    shareAudio: () => { const t = local && local.stream.getAudioTracks()[0]; return t ? { src: pcAudio && pcAudio.track === t ? 'pc' : 'captura', state: t.readyState, enabled: t.enabled } : null; },
+    screenAudio: async () => Promise.all([...peers.values()].filter((e) => e.tile).map(async (e) => {
+      const v = e.tile.video, t = v.srcObject && v.srcObject.getAudioTracks()[0];
+      let bytes = 0, level = null;
+      if (e.call && e.call.peerConnection) (await e.call.peerConnection.getStats()).forEach((r) => { if (r.type === 'inbound-rtp' && r.kind === 'audio') { bytes += r.bytesReceived || 0; level = r.audioLevel ?? level; } });
+      return { name: e.name, track: !!t, state: t ? t.readyState : null, muted: v.muted, volume: v.volume, boost: boosts.has(v) ? boosts.get(v).gain.gain.value : null, bytes, level };
+    })),
     screen: async () => Promise.all([...peers.values()].map(async (e) => {
       const sum = async (c, kind) => { let n = 0; if (c && c.peerConnection) (await c.peerConnection.getStats()).forEach((r) => { if (r.kind === 'video' && r.type === kind) n += r.bytesSent || r.bytesReceived || 0; }); return n; };
       return { name: e.name, out: !!e.out, call: !!e.call, sent: await sum(e.out, 'outbound-rtp'), got: await sum(e.call, 'inbound-rtp') };
