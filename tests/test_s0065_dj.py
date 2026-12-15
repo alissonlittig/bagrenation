@@ -43,13 +43,16 @@ FAKE_APP = """
   window.__auds = [];
   const A = window.Audio;
   // o tom falso dura 12 min (S-2782): sem duração, ele não muda a duração da música no servidor (a do YouTube vale, como no app de verdade)
-  window.Audio = function (...a) { const x = new A(...a); Object.defineProperty(x, 'duration', { get: () => NaN }); window.__auds.push(x); return x; };
+  const SD = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+  window.__djb = {};  // S-2948 (1.9.9, streaming): id -> tom local no lugar de https://djstream.localhost/<id>
+  const hook = (x) => Object.defineProperty(x, 'src', { configurable: true, get() { return SD.get.call(x); }, set(v) { const m = /djstream\\.localhost\\/([\\w-]{11})/.exec(String(v)); SD.set.call(x, m && window.__djb[m[1]] ? window.__djb[m[1]] : v); } });
+  window.Audio = function (...a) { const x = new A(...a); hook(x); Object.defineProperty(x, 'duration', { get: () => NaN }); window.__auds.push(x); return x; };
   window.Audio.prototype = A.prototype;
   window.__TAURI__ = {
     // S-2778: a 1.9.6 baixa o áudio inteiro (dj_bytes); o 'Me at the zoo' falso tem 19 s, como o vídeo (é o fim do áudio que acaba a música)
-    core: { invoke: (cmd, args) => cmd === 'dj_bytes' ? fetch(window.__TONE).then((r) => r.arrayBuffer()).then((buf) => {
-                        const sec = { jNQXAC9IVRw: 19 }[(args || {}).id]; if (!sec) return buf;
-                        const n = 44 + sec * 16000, c = buf.slice(0, n), v = new DataView(c); v.setUint32(4, n - 8, true); v.setUint32(40, n - 44, true); return c; })
+    core: { invoke: (cmd, args) => cmd === 'dj_prepare' ? fetch(window.__TONE).then((r) => r.arrayBuffer()).then((buf) => {
+                        const sec = { jNQXAC9IVRw: 19 }[(args || {}).id]; if (!sec) { window.__djb[(args || {}).id] = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })); return null; }
+                        const n = 44 + sec * 16000, c = buf.slice(0, n), v = new DataView(c); v.setUint32(4, n - 8, true); v.setUint32(40, n - 44, true); buf = c; window.__djb[(args || {}).id] = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })); return null; })
                       : cmd === 'dj_audio' ? Promise.reject('a 1.9.6 não usa mais o endereço direto') : cmd === 'is_visible' ? ok(true) : ok(null),
             Channel: class { constructor() { this.onmessage = null; } } },
     event: { listen: () => ok(() => {}) },

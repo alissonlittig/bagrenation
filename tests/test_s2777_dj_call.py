@@ -1,6 +1,6 @@
 """S-2777 (1.9.6): o Bagre DJ toca UMA vez e manda o mesmo som para todos pela call (como o bot do Discord), sem anúncio.
 3 clientes num servidor de teste (?servidor=teste-s2777-...): Ana como o app de PC (window.__TAURI__ simulado: o comando
-dj_bytes devolve os bytes de um tom local no lugar do áudio do YouTube), Bruno no site (1366) e Cris no site do celular
+dj_prepare/djstream devolvem um tom local no lugar do áudio do YouTube), Bruno no site (1366) e Cris no site do celular
 (390x844). Navegador sem som (--mute-audio); o nível é medido no Web Audio de cada um, DEPOIS do volume do DJ.
 
 Confere: nenhum player do YouTube em lugar nenhum | Ana é a fonte e Bruno/Cris ouvem pela call | volume 0% = nível 0
@@ -30,11 +30,14 @@ FAKE_APP = """
   const ok = (v) => Promise.resolve(v);
   window.__auds = [];  // os <audio> da fonte (o test_musica força um desvio neles)
   const A = window.Audio;
-  window.Audio = function (...a) { const x = new A(...a); window.__auds.push(x); return x; };
+  const SD = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+  window.__djb = {};  // S-2948 (1.9.9, streaming): id -> tom local no lugar de https://djstream.localhost/<id>
+  const hook = (x) => Object.defineProperty(x, 'src', { configurable: true, get() { return SD.get.call(x); }, set(v) { const m = /djstream\\.localhost\\/([\\w-]{11})/.exec(String(v)); SD.set.call(x, m && window.__djb[m[1]] ? window.__djb[m[1]] : v); } });
+  window.Audio = function (...a) { const x = new A(...a); hook(x); window.__auds.push(x); return x; };
   window.Audio.prototype = A.prototype;
   window.__TAURI__ = {
     // vídeo que não existe: o yt-dlp real responde 'Video unavailable' (o test_musica usa o id aaaaaaaaaaa)
-    core: { invoke: (cmd, args) => cmd === 'dj_bytes' ? ((args || {}).id === 'aaaaaaaaaaa' ? Promise.reject('ERROR: [youtube] aaaaaaaaaaa: Video unavailable') : fetch(window.__TONE).then((r) => r.arrayBuffer()))
+    core: { invoke: (cmd, args) => cmd === 'dj_prepare' ? ((args || {}).id === 'aaaaaaaaaaa' ? Promise.reject('ERROR: [youtube] aaaaaaaaaaa: Video unavailable') : fetch(window.__TONE).then((r) => r.arrayBuffer()).then((buf) => { window.__djb[(args || {}).id] = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })); return null; }))
                       : cmd === 'dj_audio' ? Promise.reject('a 1.9.6 não usa mais o endereço direto')
                       : cmd === 'is_visible' ? ok(true) : ok(null),
             Channel: class { constructor() { this.onmessage = null; } } },

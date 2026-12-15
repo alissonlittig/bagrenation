@@ -370,8 +370,16 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![set_keys, fullscreen, tray_state, notify, autostart, quit_now, is_visible, idle_secs, sysaudio::sys_audio_start, sysaudio::sys_audio_stop, djaudio::dj_audio, djaudio::dj_bytes])
+        .invoke_handler(tauri::generate_handler![set_keys, fullscreen, tray_state, notify, autostart, quit_now, is_visible, idle_secs, sysaudio::sys_audio_start, sysaudio::sys_audio_pull, sysaudio::sys_audio_stop, djaudio::dj_prepare, djaudio::dj_stats])
+        // S-2946 (1.9.9): o Bagre DJ toca em streaming. A página pede https://djstream.localhost/<id> e o app repassa
+        // o áudio do YouTube em pedaços (djaudio::serve), sem baixar a música inteira e sem gravar nada.
+        .register_asynchronous_uri_scheme_protocol("djstream", |ctx, req, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn(async move { responder.respond(djaudio::serve(app, req).await); });
+        })
         .setup(|app| {
+            let h = app.handle().clone();
+            std::thread::spawn(move || { djaudio::purge_music(&h); }); // nenhuma música fica em disco (S-2946)
             build_tray(app)?;
             hook_thread(app.handle().clone());
             let w = app.get_webview_window("main").unwrap();

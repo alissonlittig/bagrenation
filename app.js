@@ -156,7 +156,7 @@
     st: new Map(),            // canal de voz -> { q, i, at, pos, paused, loop, v }
     off: null, rtt: Infinity, // relógio do servidor menos o meu (ms)
     frame: null, ready: false, tk: null, hello: 0, // iframe do player e o último aviso dele
-    aud: null, blobs: new Map(), fb: new Set(), pre: '', // anfitrião (S-2777): <audio> com os bytes do yt-dlp, no Web Audio
+    aud: null, blobs: new Map(), fb: new Set(), pre: '', // anfitrião (S-2777; streaming no S-2946): <audio> pelo djstream, no Web Audio
     host: '', in: null, ac: null, lac: null, track: null, dest: null, gLocal: null, anSend: null, anOut: null, err: '', errAt: 0, wantAt: 0, // S-2777: quem toca e o som recebido
     loaded: '', loadAt: 0, fixAt: 0, endSent: '', durSent: '', badSent: '', sentVol: '', blocked: false, err153: false,
     vol: Number.isFinite(djVol0) && store('djvol') !== null ? Math.min(100, Math.max(0, djVol0)) : 70,
@@ -172,7 +172,7 @@
     if (!peerLib) {
       peerLib = new Promise((resolve) => {
         const s = document.createElement('script');
-        s.src = 'signal.js?v=0065';
+        s.src = 'signal.js?v=2947';
         s.onload = () => { Peer.setup(() => `${CHAT.replace('https:', 'wss:')}/rtc${sq() ? `?${sq()}` : ''}`); resolve(true); }; // S-0065: com a sessão
         s.onerror = () => { peerLib = null; s.remove(); resolve(false); }; // falhou: a próxima tentativa baixa de novo
         document.head.append(s);
@@ -546,21 +546,92 @@
     return sdp;
   }
 
+  // S-2946 (1.9.9): codificador da tela. Cada pessoa assistindo tem a sua conexão e o navegador codifica o vídeo uma vez
+  // para cada uma. Medido na 1.9.8: VP8 em software (libvpx) em todas. Agora, se o PC tem codificador H.264 na placa de
+  // vídeo (mediaCapabilities diz "powerEfficient"), a oferta prefere H.264: a placa codifica e o processador folga.
+  // Se mesmo assim sair H.264 em software (OpenH264), volta ao padrão do navegador e chama todo mundo de novo.
+  const enc = { h264: false, soft: false, impl: '', hw: null, bad: 0 };
+  async function encProbe(track) {
+    enc.h264 = false; enc.bad = 0;
+    if (enc.soft || !navigator.mediaCapabilities || !navigator.mediaCapabilities.encodingInfo || !window.RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return;
+    const t = target(track);
+    try {
+      const r = await navigator.mediaCapabilities.encodingInfo({ type: 'webrtc', video: { contentType: 'video/H264', width: t.w, height: t.h, bitrate: t.bitrate, framerate: t.fps } });
+      enc.h264 = !!(r && r.supported && r.powerEfficient);
+    } catch { enc.h264 = false; }
+  }
+  function encPrefer(pc) { // antes da oferta: H.264 na frente; o resto fica na ordem do navegador (quem não tem H.264 cai no VP8)
+    if (!enc.h264 || enc.soft) return;
+    try {
+      const caps = RTCRtpReceiver.getCapabilities('video').codecs;
+      const rank = (c) => (/profile-level-id=42e01f/i.test(c.sdpFmtpLine || '') && /packetization-mode=1/.test(c.sdpFmtpLine || '') ? 0 : /profile-level-id=42/i.test(c.sdpFmtpLine || '') ? 1 : 2);
+      const h = caps.filter((c) => /h264/i.test(c.mimeType)).sort((x, y) => rank(x) - rank(y));
+      if (!h.length) return;
+      const order = [...h, ...caps.filter((c) => !/h264/i.test(c.mimeType))];
+      for (const tr of pc.getTransceivers()) if (tr.sender && tr.sender.track && tr.sender.track.kind === 'video' && tr.setCodecPreferences) tr.setCodecPreferences(order);
+    } catch (err) { console.warn('BAGRENATION: preferência de codec não aplicada', err); }
+  }
+  async function encCheck() { // a cada 6 s enquanto transmito: o codificador que saiu é mesmo o da placa?
+    if (!local) return;
+    const e = [...peers.values()].find((x) => x.out && x.out.peerConnection && x.out.peerConnection.connectionState === 'connected');
+    if (!e) return;
+    let o, codec = '';
+    try {
+      const st = await e.out.peerConnection.getStats();
+      st.forEach((r) => { if (r.type === 'outbound-rtp' && r.kind === 'video') o = r; });
+      if (o && o.codecId && st.get(o.codecId)) codec = st.get(o.codecId).mimeType;
+    } catch { return; }
+    if (!o || !o.encoderImplementation || !o.framesEncoded) return;
+    enc.impl = `${codec.replace('video/', '')} ${o.encoderImplementation}`;
+    enc.hw = o.powerEfficientEncoder === true;
+    if (!enc.h264 || !/h264/i.test(codec)) return;
+    enc.bad = enc.hw ? 0 : enc.bad + 1;
+    if (enc.bad < 2) return;
+    console.warn('BAGRENATION: H.264 saiu em software; voltando ao codec padrão', o.encoderImplementation);
+    enc.soft = true; enc.h264 = false;
+    for (const x of peers.values()) if (x.out) callPeer(x);
+    renderQuality();
+  }
+  setInterval(() => { if (local) encCheck(); }, 6000);
+
   function callPeer(e) {
     if (e.nowatch || !local || !withMe(e) || !peer || !peer.open || !e.conn || !e.conn.open) return;
     if (e.out) e.out.close();
-    const call = peer.call(e.id, local.stream, { sdpTransform: hifi });
+    const call = peer.call(e.id, local.stream, { sdpTransform: hifi, prepare: encPrefer });
     if (!call) return;
     e.out = call;
     const pc = call.peerConnection;
-    pc.addEventListener('connectionstatechange', () => { if (pc.connectionState === 'connected') tune(pc); });
-    call.on('close', () => { if (e.out === call) e.out = null; });
+    pc.addEventListener('connectionstatechange', () => { if (pc.connectionState === 'connected') tuneAll(); });
+    call.on('close', () => { if (e.out === call) { e.out = null; tuneAll(); } });
     call.on('error', () => {});
+  }
+
+  // S-2946 (1.9.9): o que cada pessoa recebe depende de quantas assistem. O envio somado tem teto (24 Mb/s) dividido
+  // entre elas; e quando o vídeo é codificado no processador (sem a placa), com 3 ou mais assistindo vai a 30 fps e
+  // com 5 ou mais a até 720p: três codificações de 1080p60 em software não cabem num notebook.
+  const SEND_CAP = 24e6;
+  function viewers() { let n = 0; for (const e of peers.values()) if (e.out) n++; return n; }
+  function plan(track, count) {
+    const q = target(track || (local && local.stream.getVideoTracks()[0]));
+    const n = Math.max(1, count || viewers());
+    let { w, h, fps, scale } = q;
+    let cut = '';
+    if (!enc.h264) {
+      if (n >= 3 && fps > 30) { fps = 30; cut = '30 fps'; }
+      if (n >= 5 && h > 720) { const k = h / 720; scale *= k; w = Math.round(w / k); h = 720; cut = '720p a 30 fps'; }
+    }
+    const want = Math.min(20e6, Math.max(1.5e6, w * h * fps * 0.09));
+    const bitrate = Math.round(Math.max(1.5e6, Math.min(want, SEND_CAP / n)));
+    return { w, h, fps, scale, bitrate, n, cut };
+  }
+  function tuneAll() {
+    for (const e of peers.values()) if (e.out && e.out.peerConnection && e.out.peerConnection.connectionState === 'connected') tune(e.out.peerConnection);
+    renderQuality();
   }
 
   // Limites de envio aplicados depois da negociação (antes disso o navegador recusa).
   function tune(pc) {
-    const q = target(local && local.stream.getVideoTracks()[0]);
+    const q = plan();
     const motion = $('hint').value === 'motion';
     for (const sender of pc.getSenders()) {
       if (!sender.track) continue;
@@ -595,8 +666,9 @@
   function renderQuality() {
     for (const b of $('qRes').children) b.setAttribute('aria-pressed', String(b.dataset.v === qRes));
     for (const b of $('qFps').children) b.setAttribute('aria-pressed', String(Number(b.dataset.v) === qFps));
-    const t = target(local && local.stream.getVideoTracks()[0]);
-    $('qNote').textContent = `${qName()}: até ${mbps(t.bitrate)} de envio para cada pessoa assistindo.`;
+    const t = plan();
+    $('qNote').textContent = `${qName()}: até ${mbps(t.bitrate)} de envio para cada pessoa assistindo.`
+      + (t.cut ? ` Com ${t.n} pessoas assistindo, este PC envia ${t.cut} para não travar.` : '');
     $('settingsBtn').title = `Qualidade da transmissão: ${qName()}`;
   }
   function applyQuality() {
@@ -610,7 +682,7 @@
     // applyConstraints troca o conjunto inteiro: na "fonte" o limite de tamanho sai
     track.applyConstraints(videoWant()).catch(() => {}).then(() => {
       renderQuality();
-      for (const e of peers.values()) if (e.out && e.out.peerConnection) tune(e.out.peerConnection);
+      tuneAll();
     });
   }
   // Internet não aguenta: 3 leituras seguidas (~6 s) limitadas pela rede ou com banda estimada abaixo de 60% do pedido.
@@ -652,23 +724,40 @@
   async function startPcAudio() {
     stopPcAudio(); // trocar de tela: a captura anterior sai
     const ac = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
-    await ac.audioWorklet.addModule('pcm-worklet.js?v=1354');
-    const node = new AudioWorkletNode(ac, 'pcm-in', { numberOfInputs: 0, outputChannelCount: [2] });
-    const dest = ac.createMediaStreamDestination();
-    dest.channelCount = 2;
-    node.connect(dest);
-    const ch = new DESK.core.Channel();
-    ch.onmessage = (m) => { const b = m instanceof ArrayBuffer ? m : new Uint8Array(m).buffer; node.port.postMessage(b, [b]); };
+    let gen = 0;
     try {
-      await DESK.core.invoke('sys_audio_start', { onChunk: ch });
-    } catch (err) {
-      ac.close();
+      await ac.audioWorklet.addModule('pcm-worklet.js?v=1354');
+      const node = new AudioWorkletNode(ac, 'pcm-in', { numberOfInputs: 0, outputChannelCount: [2] });
+      const dest = ac.createMediaStreamDestination();
+      dest.channelCount = 2;
+      node.connect(dest);
+      gen = await DESK.core.invoke('sys_audio_start');
+      await ac.resume();
+      const track = dest.stream.getAudioTracks()[0];
+      const me = pcAudio = { track, on: true, pulls: 0, bytes: 0, stop() { me.on = false; DESK.core.invoke('sys_audio_stop').catch(() => {}); track.stop(); ac.close().catch(() => {}); } };
+      // S-2946 (1.9.9): a página PUXA o som (>= 60 ms por pedido). Antes o app empurrava 50 blocos por segundo, cada um
+      // com 1 script + 1 pedido atravessando o processo principal do WebView2 (~40% de um núcleo só nisso).
+      (async () => {
+        let fails = 0;
+        while (me.on) {
+          let b;
+          try { b = await DESK.core.invoke('sys_audio_pull', { gen }); } catch {
+            // a captura parou sem eu pedir (ex.: a página ficou 5 s travada): liga de novo, até 3 vezes
+            if (!me.on || ++fails > 3) break;
+            try { gen = await DESK.core.invoke('sys_audio_start'); } catch { break; }
+            continue;
+          }
+          if (!me.on) break;
+          const buf = b instanceof ArrayBuffer ? b : new Uint8Array(b).buffer;
+          if (buf.byteLength) { me.pulls++; me.bytes += buf.byteLength; node.port.postMessage(buf, [buf]); }
+        }
+      })();
+      return track;
+    } catch (err) { // C2 da auditoria: nada fica aberto quando algo falha no meio
+      if (gen) DESK.core.invoke('sys_audio_stop').catch(() => {});
+      ac.close().catch(() => {});
       throw err;
     }
-    await ac.resume();
-    const track = dest.stream.getAudioTracks()[0];
-    pcAudio = { track, stop() { DESK.core.invoke('sys_audio_stop').catch(() => {}); track.stop(); ac.close().catch(() => {}); } };
-    return track;
   }
   function stopPcAudio() { if (pcAudio) { pcAudio.stop(); pcAudio = null; } }
 
@@ -688,7 +777,8 @@
     }
     const video = stream.getVideoTracks()[0];
     let audio = stream.getAudioTracks()[0];
-    if (!video) { stream.getTracks().forEach((t) => t.stop()); return; }
+    // B4 da auditoria: saiu do canal com o seletor de tela aberto: a captura não pode ficar rodando sem ninguém ver
+    if (!video || !inVoice) { stream.getTracks().forEach((t) => t.stop()); return; }
     const surface = video.getSettings().displaySurface;
     let leak = false; // som do sistema com risco de levar a voz do BAGRENATION junto
     let pcWhole = false; // S-2943: janela sem o som dela: vai o som do PC todo (sem o BAGRENATION)
@@ -707,6 +797,8 @@
         leak = !!audio && surface === 'monitor';
       }
     } else if (audio && surface === 'monitor' && !audio.getSettings().restrictOwnAudio) leak = true;
+    await encProbe(video);
+    if (!inVoice) { stream.getTracks().forEach((t) => t.stop()); if (pcAudio && pcAudio.track === audio) stopPcAudio(); return; } // B4
     video.contentHint = $('hint').value;
     video.addEventListener('ended', () => { if (local && local.stream === stream) stopShare(); });
     if (audio) { audio.contentHint = 'music'; audio.enabled = !audioMuted; }
@@ -740,7 +832,7 @@
     if (!local) return;
     const l = local;
     local = null; // S-2782: no Android, parar a captura avisa o fim (pararTela) e chama stopShare de novo no meio: roda 1 vez só
-    l.stream.getTracks().forEach((t) => t.stop());
+    l.stream.getTracks().forEach((t) => { meterDrop(t); t.stop(); });
     stopPcAudio();
     l.tile.el.remove();
     for (const e of peers.values()) { e.nowatch = false; if (e.out) e.out.close(); }
@@ -1385,8 +1477,11 @@
   }
 
   // ---------- números de cada transmissão ----------
+  // S-2946 (A5/A6 da auditoria): com o app escondido (bandeja, aba atrás) ninguém vê números nem listas: não refaz.
+  const unseen = () => document.hidden || document.documentElement.classList.contains('app-hidden');
+  let statsBusy = false;
   async function updateStats() {
-    if (local) {
+    if (local && !unseen()) {
       const s = local.stream.getVideoTracks()[0].getSettings();
       const outs = [...peers.values()].filter((e) => e.out && e.out.peerConnection && e.out.peerConnection.connectionState === 'connected');
       const parts = [`${s.width || '?'}×${s.height || '?'}`, `${Math.round(s.frameRate || 0)} fps`];
@@ -1408,7 +1503,7 @@
           parts[0] = `${o.frameWidth}×${o.frameHeight}`;
           parts[1] = `${Math.round(o.framesPerSecond || 0)} fps`;
           if (mbps > 0) parts.push(`${mbps.toFixed(1).replace('.', ',')} Mb/s`);
-          checkBand(o.qualityLimitationReason === 'bandwidth', avail || 0, target(local.stream.getVideoTracks()[0]));
+          checkBand(o.qualityLimitationReason === 'bandwidth', avail || 0, plan());
           if (o.qualityLimitationReason === 'cpu') parts.push('limitado pelo processador');
           if (o.qualityLimitationReason === 'bandwidth') parts.push('limitado pela rede');
           tip = `Capturando ${s.width}×${s.height} a ${Math.round(s.frameRate || 0)} fps · codec ${codec || '?'} (${o.encoderImplementation || '?'})`
@@ -1420,6 +1515,7 @@
       local.tile.stats(parts.join(' · '), tip);
     }
     for (const e of peers.values()) {
+      if (unseen()) break;
       const pc = e.call && e.call.peerConnection;
       if (!e.tile || !pc || pc.connectionState !== 'connected') continue;
       let inbound, rtt;
@@ -1445,7 +1541,7 @@
       e.tile.stats(parts.join(' · '));
     }
     for (const e of peers.values()) await voiceStats(e);
-    renderPeople();
+    if (!unseen()) renderPeople();
   }
 
   // ---------- pessoas ----------
@@ -1687,6 +1783,7 @@
     return h ? `${h}:${two(m)}:${two(s % 60)}` : `${two(m)}:${two(s % 60)}`;
   }
   function vcTick() {
+    if (unseen()) return;
     const now = Date.now() + vcOff;
     for (const el of document.querySelectorAll('.chan[data-ch] .chan-time')) {
       const ts = vct.get(el.closest('.chan').dataset.ch);
@@ -1774,12 +1871,14 @@
     if (!navigator.onLine) { chat.timer = setTimeout(chatConnect, 3000); return; }
     const ws = chat.ws = new WebSocket(`${CHAT.replace(/^http/, 'ws')}/ws`);
     ws.addEventListener('open', () => {
-      chat.backoff = 0;
+      chat.backoff = 0; chat.rx = Date.now();
       ws.send(JSON.stringify({ t: 'v' })); // entendo canais: o servidor manda também as mensagens dos outros canais
       chatState(); sendMe(); // S-0065: o histórico de outro canal é pedido depois do portão (onOk)
       djClock(ws);
     });
     ws.addEventListener('message', (ev) => {
+      if (chat.deaf === ws) return; // só no teste: finge que a conexão morreu sem avisar
+      chat.rx = Date.now(); // qualquer coisa que chega (inclusive o 'pong') prova que a conexão está viva
       let d;
       try { d = JSON.parse(ev.data); } catch { return; }
       if (chat.ws === ws && d && typeof d === 'object') onChat(d);
@@ -1796,6 +1895,30 @@
     chatState();
   }
   const chatOpen = () => !!chat.ws && chat.ws.readyState === WebSocket.OPEN;
+  // S-2946 (B1 da auditoria): depois de repouso ou troca de rede o WebSocket do chat pode ficar "aberto" sem passar
+  // mais nada (o navegador só descobre minutos depois, ou nunca). O cliente manda 'ping' a cada 25 s e o servidor
+  // responde 'pong': sem NADA chegando há 60 s a conexão está morta: fecha e conecta de novo, sem recarregar.
+  function chatKick() {
+    const w = chat.ws;
+    if (!w) return;
+    chat.ws = null;
+    try { w.close(); } catch { /* já fechou */ }
+    sess.ok = false;
+    chatState();
+    typers.clear(); renderTyping();
+    if (!sess.locked) chatConnect();
+  }
+  function chatAlive() { // roda a cada 25 s
+    if (!chatOpen()) return;
+    if (Date.now() - (chat.rx || 0) > 60000) { chatKick(); return; }
+    chat.ws.send('ping');
+  }
+  function chatWake() { // voltou a rede ou a janela: se está calado há 30 s, pergunta e espera 6 s pela resposta
+    if (!chatOpen() || Date.now() - (chat.rx || 0) < 30000) return;
+    const w = chat.ws, at = Date.now();
+    try { w.send('ping'); } catch { /* fechando */ }
+    setTimeout(() => { if (chat.ws === w && (chat.rx || 0) < at) chatKick(); }, 6000);
+  }
   function chatState() {
     $('chatState').textContent = chatOpen() ? (chat.loading ? 'carregando…' : '') : chat.list.length ? 'reconectando…' : 'conectando…';
   }
@@ -1932,7 +2055,7 @@
     el.replaceChildren(...parts);
   }
   setInterval(() => { if (typers.size) renderTyping(); }, 1000);
-  setInterval(() => { if (chatOpen()) chat.ws.send('ping'); }, 25000); // sinal de vida: sem ele o servidor põe offline
+  setInterval(chatAlive, 25000); // sinal de vida: sem ele o servidor põe offline; e detector de conexão morta (B1)
   const atBottom = () => { const b = $('chatScroll'); return b.scrollHeight - b.scrollTop - b.clientHeight < 80; };
   const scrollDown = () => { const b = $('chatScroll'); b.scrollTop = b.scrollHeight; };
   function renderChat(down) {
@@ -2529,7 +2652,8 @@
   let micJob = Promise.resolve();
   function openMic(byUser) {
     const seq = ++micSeq;
-    micJob = micJob.then(() => (seq === micSeq && inVoice ? doOpenMic(byUser) : undefined));
+    micJob = micJob.then(() => (seq === micSeq && inVoice ? doOpenMic(byUser) : undefined))
+      .catch((err) => { console.warn('BAGRENATION: abrir o microfone falhou', err); }); // B2: 1 erro não trava as próximas aberturas
     return micJob;
   }
   async function doOpenMic(byUser) {
@@ -2558,7 +2682,9 @@
       return;
     }
     if (!inVoice) { stream.getTracks().forEach((t) => t.stop()); return; } // saiu do canal durante o pedido
-    const track = voice.track = stream.getAudioTracks()[0];
+    const track = stream.getAudioTracks()[0];
+    if (!track) { stream.getTracks().forEach((t) => t.stop()); voice.err = 'NotFoundError'; renderVoice(); return; }
+    voice.track = track;
     voice.tap = track.clone();
     voice.err = '';
     track.addEventListener('ended', () => { // aparelho desconectado
@@ -2577,7 +2703,7 @@
   function closeMic(swapping) {
     if (!swapping) micSeq++;
     micTest(false);
-    for (const t of [voice.track, voice.tap]) if (t) t.stop();
+    for (const t of [voice.track, voice.tap]) if (t) { meterDrop(t); t.stop(); }
     voice.track = voice.tap = null;
     if (voice.talking) { voice.talking = false; broadcast({ t: 'talk', on: false }); }
     if (!swapping) {
@@ -3062,7 +3188,15 @@
     voiceStats: async () => (await Promise.all([...peers.values()].map(voiceStats))).filter(Boolean),
     // bytes de vídeo da tela enviados/recebidos por pessoa (teste de ponta a ponta)
     // S-2943: a trilha de som da minha tela (o que vai) e o som das telas que chegam (trilha, elemento, bytes)
-    shareAudio: () => { const t = local && local.stream.getAudioTracks()[0]; return t ? { src: pcAudio && pcAudio.track === t ? 'pc' : 'captura', state: t.readyState, enabled: t.enabled } : null; },
+    shareAudio: () => { const t = local && local.stream.getAudioTracks()[0]; return t ? { src: pcAudio && pcAudio.track === t ? 'pc' : 'captura', state: t.readyState, enabled: t.enabled, pulls: pcAudio ? pcAudio.pulls : 0, bytes: pcAudio ? pcAudio.bytes : 0 } : null; },
+    // S-2947: ganchos dos testes da 1.9.9 (codificador da tela, plano por espectador, chat zumbi, microfone)
+    enc: () => ({ h264: enc.h264, soft: enc.soft, impl: enc.impl, hw: enc.hw, viewers: viewers(), plan: plan(), sharing: !!local, tracks: local ? local.stream.getTracks().map((t) => `${t.kind}:${t.readyState}`) : [] }),
+    plan: (n, hw) => { const was = enc.h264; enc.h264 = !!hw; try { return plan(null, n); } finally { enc.h264 = was; } },
+    chatZombie: () => { const w = chat.ws; chat.deaf = w; chat.rx = Date.now() - 61000; chatAlive(); return chat.ws !== w; },
+    chatInfo: () => ({ open: chatOpen(), deafIsCurrent: !!chat.ws && chat.deaf === chat.ws, rxAgo: Date.now() - (chat.rx || 0), ok: sess.ok }),
+    micInfo: () => ({ live: !!(voice.track && voice.track.readyState === 'live'), err: voice.err, inVoice }),
+    micOpen: () => openMic(true),
+    leaveVoice: () => leaveVoice(),
     screenAudio: async () => Promise.all([...peers.values()].filter((e) => e.tile).map(async (e) => {
       const v = e.tile.video, t = v.srcObject && v.srcObject.getAudioTracks()[0];
       let bytes = 0, level = null;
@@ -3097,7 +3231,7 @@
       const tk = dj.tk;
       const at = tk ? (tk.st === 1 ? tk.t + (Date.now() - tk.ts) / 1000 : tk.t) : null;
       return { id: cur && cur.id, k: cur && cur.k, title: cur && cur.t, paused: s ? s.paused : null, target: s && cur ? djPos(s) : null,
-        st: tk ? tk.st : null, at, now: Date.now(), pid: tk ? tk.id : '', pv: tk ? tk.v : null, pm: tk ? tk.m : null, ready: dj.ready, frame: !!dj.frame, aud: !!dj.aud, results: !!dj.res, soundMs: dj.aud ? dj.aud.soundMs : null, fb: [...dj.fb], blocked: dj.blocked,
+        st: tk ? tk.st : null, at, now: Date.now(), pid: tk ? tk.id : '', pv: tk ? tk.v : null, pm: tk ? tk.m : null, ready: dj.ready, frame: !!dj.frame, aud: !!dj.aud, results: !!dj.res, soundMs: dj.aud ? dj.aud.soundMs : null, src: dj.aud ? dj.aud.a.currentSrc || dj.aud.a.src || '' : '', buf: dj.aud && dj.aud.a.buffered.length ? dj.aud.a.buffered.end(dj.aud.a.buffered.length - 1) : 0, dur: dj.aud && Number.isFinite(dj.aud.a.duration) ? dj.aud.a.duration : 0, ct: dj.aud ? dj.aud.a.currentTime : 0, pre: dj.pre, fb: [...dj.fb], blocked: dj.blocked,
         q: s ? s.q.map((x) => x.t) : [], i: s ? s.i : -1, loop: s ? s.loop : 'off', auto: s ? !!s.auto : false, stay: s ? s.stay || 0 : 0, off: dj.off, rtt: dj.rtt, vol: dj.vol, mute: dj.mute || voice.deaf, fixes: dj.fixes,
         host: dj.host, me: myId, lv: djLevels(), err: dj.err, loading: !!(dj.aud && dj.aud.loading), iframes: document.querySelectorAll('iframe[src*="player.html"]:not(.dj-probe), iframe[src*="youtube.com/embed"]').length };
     },
@@ -3220,21 +3354,22 @@
     dj.sentVol = '';
     return ac;
   }
-  function djBlob(id) { // Promise<blob: URL> com o áudio inteiro (yt-dlp); guarda as 4 últimas (a próxima já fica pronta)
+  // S-2946 (1.9.9): streaming. Antes o app baixava a música INTEIRA (dj_bytes) e só então tocava. Agora o app só acha
+  // o endereço direto (dj_prepare) e o <audio> toca por https://djstream.localhost/<id>: o app repassa o áudio do YouTube
+  // em pedaços, conforme o <audio> pede. Nada é gravado em disco e a música inteira nunca fica na memória.
+  function djSrc(id, fresh) { // Promise<endereço de streaming>; guarda as 4 últimas (a próxima da fila já fica resolvida)
     const c = dj.blobs.get(id);
-    if (c) return c.p;
-    const p = DESK.core.invoke('dj_bytes', { id }).then((buf) => {
-      const u = URL.createObjectURL(new Blob([buf])); // o tipo o navegador descobre pelo conteúdo (webm, m4a)
-      const it = dj.blobs.get(id);
-      if (it) it.url = u; else URL.revokeObjectURL(u);
-      return u;
-    }, (err) => { dj.blobs.delete(id); throw err; });
-    dj.blobs.set(id, { p, url: '' });
+    if (c && !fresh) return c.p;
+    const p = DESK.core.invoke('dj_prepare', { id, fresh: !!fresh }).then(
+      () => `${location.protocol === 'http:' ? 'http' : 'https'}://djstream.localhost/${id}`,
+      (err) => { if (dj.blobs.get(id)?.p === p) dj.blobs.delete(id); throw err; },
+    );
+    dj.blobs.delete(id);
+    dj.blobs.set(id, { p });
     while (dj.blobs.size > 4) {
-      const [k, v] = dj.blobs.entries().next().value;
+      const k = dj.blobs.keys().next().value;
       if (dj.aud && dj.aud.id === k) break;
       dj.blobs.delete(k);
-      if (v.url) URL.revokeObjectURL(v.url);
     }
     return p;
   }
@@ -3242,7 +3377,8 @@
     const ac = djGraph();
     const a = new Audio();
     a.preload = 'auto';
-    const src = ac.createMediaElementSource(a); // mesmo origin (blob:): o som entra no Web Audio
+    a.crossOrigin = 'anonymous'; // o djstream responde com CORS: o som entra no Web Audio (e vai para a call)
+    const src = ac.createMediaElementSource(a);
     src.connect(dj.anSend);
     src.connect(dj.gLocal);
     const x = dj.aud = { a, src, id: '', play: false, retried: '', t0: 0, soundMs: null, timer: 0, loading: false };
@@ -3253,7 +3389,8 @@
     };
     x.timer = setInterval(tell, 250);
     for (const ev of ['playing', 'pause', 'ended', 'waiting', 'seeked']) a.addEventListener(ev, tell);
-    a.addEventListener('playing', () => { if (x.soundMs === null && x.t0) x.soundMs = Math.round(performance.now() - x.t0); });
+    a.addEventListener('playing', () => { x.loading = false; if (x.soundMs === null && x.t0) x.soundMs = Math.round(performance.now() - x.t0); });
+    a.addEventListener('canplay', () => { x.loading = false; });
     a.addEventListener('loadedmetadata', () => { // chegou o áudio: vai para o ponto em que o canal está agora
       const s = dj.st.get(myVch), cur = djCur(s);
       if (cur && cur.id === x.id) a.currentTime = djPos(s);
@@ -3265,8 +3402,8 @@
   function audFail(x, id, why) { // o áudio direto falhou: 1 nova tentativa; depois avisa e pula (nunca o player do YouTube)
     if (dj.aud !== x || x.id !== id) return;
     x.loading = false;
-    const it = dj.blobs.get(id); dj.blobs.delete(id); if (it && it.url) URL.revokeObjectURL(it.url);
-    if (x.retried !== id) { x.retried = id; x.id = ''; dj.loaded = ''; djSync(); return; }
+    dj.blobs.delete(id);
+    if (x.retried !== id) { x.retried = id; x.fresh = id; x.id = ''; dj.loaded = ''; djSync(); return; } // 2ª vez: endereço novo
     const s = dj.st.get(myVch), cur = djCur(s);
     console.warn('Bagre DJ: áudio direto falhou', id, why);
     if (!cur || cur.id !== id || dj.badSent === cur.k) return;
@@ -3282,7 +3419,8 @@
       if (d.id === x.id) { if (a.src) a.currentTime = d.at; x.play = d.play; if (d.play) a.play().catch(() => {}); else a.pause(); return; }
       x.id = d.id; x.play = d.play; x.t0 = performance.now(); x.soundMs = null; x.loading = true;
       a.pause(); a.removeAttribute('src'); a.load();
-      djBlob(d.id).then((url) => { if (dj.aud === x && x.id === d.id) { x.loading = false; a.src = url; } }, (err) => audFail(x, d.id, String(err)));
+      const fresh = x.fresh === d.id; x.fresh = '';
+      djSrc(d.id, fresh).then((url) => { if (dj.aud === x && x.id === d.id) { a.src = url; if (x.play) a.play().catch(() => {}); } }, (err) => audFail(x, d.id, String(err)));
     } else if (d.op === 'play') { x.play = true; if (a.src) a.play().catch(() => {}); }
     else if (d.op === 'pause') { x.play = false; a.pause(); }
     else if (d.op === 'seek') { if (a.src) a.currentTime = Math.max(0, Number(d.at) || 0); }
@@ -3459,7 +3597,7 @@
       else if (tk.st === 1 && Math.abs(est - target) > 1 && late > 2500) { dj.fixAt = Date.now(); dj.fixes++; djCmd({ op: 'seek', at: target + 0.15 }); }
       dj.blocked = (tk.st !== 1 && tk.st !== 3 && !dj.aud.loading && Date.now() - dj.loadAt > 5000) || (dj.ac && dj.ac.state !== 'running'); // navegador barrou o som sem um clique
       const nx = s.q[s.i + 1];
-      if (tk.st === 1 && nx && dj.pre !== nx.k) { dj.pre = nx.k; djBlob(nx.id).catch(() => {}); } // a próxima já fica pronta
+      if (tk.st === 1 && nx && dj.pre !== nx.k) { dj.pre = nx.k; djSrc(nx.id).catch(() => {}); } // a próxima já fica com o endereço resolvido
     }
     $('djTap').hidden = !dj.blocked;
   }
@@ -3474,12 +3612,12 @@
     if (dj.err && Date.now() - dj.errAt < 15000) return dj.err;
     if (!cur) return '';
     if (!dj.host) return 'Ninguém neste canal está com o app de PC aberto. O Bagre DJ toca por um app de PC e manda o som para todos, sem anúncio. Abra o BAGRENATION no PC para ouvir.';
-    if (dj.host === myId) return dj.aud && dj.aud.loading ? 'Baixando a música (alguns segundos)…' : '';
+    if (dj.host === myId) return dj.aud && dj.aud.loading ? 'Abrindo a música…' : '';
     const h = peers.get(dj.host);
     if (!dj.in || dj.in.l.pc.connectionState !== 'connected') return `Ligando o som do DJ (sai do app de PC de ${h ? h.name : 'alguém'})…`;
     return '';
   }
-  setInterval(() => { if (room) { djSync(); djProgress(); djCardsTick(); djBeat(); } }, 500);
+  setInterval(() => { if (!room) return; djSync(); djBeat(); if (!unseen()) { djProgress(); djCardsTick(); } }, 500);
 
   // painel do Bagre DJ
   function renderDj() {
@@ -4034,13 +4172,14 @@
     const busy = local || (inVoice && peers.size);
     if (busy && !wakeLock && navigator.wakeLock && document.visibilityState === 'visible') {
       navigator.wakeLock.request('screen').then((l) => { wakeLock = l; l.addEventListener('release', () => { wakeLock = null; }); }).catch(() => {});
-    }
+    } else if (!busy && wakeLock) wakeLock.release().catch(() => {}); // B8: saiu da voz/parou de transmitir: a tela volta a apagar
   }, 5000);
-  setInterval(() => { if (room) updateStats(); }, 2000);
+  setInterval(() => { if (!room || statsBusy || (unseen() && !inVoice)) return; statsBusy = true; updateStats().catch(() => {}).finally(() => { statsBusy = false; }); }, 2000);
 
   // ---------- nível de áudio: medidor de quem transmite e "som tocando" em cada tela ----------
   let ac = null;
   const meters = new WeakMap(); // faixa de áudio -> analisador
+  function meterDrop(track) { const m = track && meters.get(track); if (m) { try { m.src.disconnect(); } catch { /* já solto */ } meters.delete(track); } } // C1: track.stop() não dispara 'ended'
   function level(stream) { // RMS 0..1 do áudio que está saindo/chegando
     const track = stream && stream.getAudioTracks()[0];
     if (!track || !track.enabled || track.readyState !== 'live') return 0;
@@ -4057,7 +4196,7 @@
       const src = ac.createMediaStreamSource(new MediaStream([track]));
       src.connect(an);
       track.addEventListener('ended', () => src.disconnect());
-      m = { an, buf: new Float32Array(an.fftSize) };
+      m = { an, src, buf: new Float32Array(an.fftSize) };
       meters.set(track, m);
     }
     m.an.getFloatTimeDomainData(m.buf);
@@ -4141,7 +4280,7 @@
 
   const SOUND = 0.015; // acima disso a tela "acende" (alguém falando, música, tiro…)
   setInterval(() => {
-    if (!room) return;
+    if (!room || unseen()) return; // medidor e "som tocando" são só visuais
     const mine = local ? level(local.stream) : 0;
     const db = mine > 0 ? 20 * Math.log10(mine) : -99;
     const lit = Math.max(0, Math.min(5, Math.round(((db + 50) / 44) * 5))); // -50 dB..-6 dB -> 0..5 barras
@@ -4350,6 +4489,7 @@
     voice.out = $('outSelect').value; store('vout', voice.out);
     for (const e of peers.values()) { sink(e.audio); if (e.tile) sink(e.tile.video); }
     if (boostAc && boostAc.setSinkId) boostAc.setSinkId(voice.out).catch(() => {});
+    for (const c of [dj.ac, dj.lac]) if (c && c.setSinkId) c.setSinkId(voice.out).catch(() => {}); // B7: o Bagre DJ muda de aparelho junto
     sink(testAudio);
   });
   $('micTestBtn').addEventListener('click', () => micTest(!voice.testing));
@@ -4547,7 +4687,7 @@
   });
   window.matchMedia('(min-width: 1200px)').addEventListener('change', () => { if (chatSeen()) readAll(); });
   window.matchMedia('(max-width: 960px)').addEventListener('change', () => togglePanel(!narrow())); // janela cresceu: a lateral volta fixa
-  document.addEventListener('visibilitychange', () => { if (chatSeen()) readAll(); });
+  document.addEventListener('visibilitychange', () => { if (chatSeen()) readAll(); if (!document.hidden) chatWake(); });
   $('nameInput').addEventListener('change', () => {
     setName($('nameInput').value);
     if (local) local.tile.setName();
@@ -4659,7 +4799,7 @@
     chat.ws.send(JSON.stringify({ t: 'typing', ch: textCh }));
   });
 
-  window.addEventListener('online', () => { refreshStatus(); if (peer && peer.disconnected && !peer.destroyed) peer.reconnect(); if (!chat.ws) chatConnect(); });
+  window.addEventListener('online', () => { refreshStatus(); if (peer && peer.disconnected && !peer.destroyed) peer.reconnect(); if (!chat.ws) chatConnect(); else chatWake(); });
   window.addEventListener('offline', refreshStatus);
   // ao fechar a aba: avisa a sala e libera os IDs na hora (senão o diretório fica preso por ~1 min)
   window.addEventListener('pagehide', () => {
@@ -5011,7 +5151,13 @@
       if (payload === 'deaf') setDeaf(!voice.deaf);
       else if (voice.track) setMuted(!voice.muted); else openMic(true);
     });
-    const shown = (on) => { document.documentElement.classList.toggle('app-hidden', on !== true); if (chatSeen()) readAll(); };
+    const shown = (on) => {
+      document.documentElement.classList.toggle('app-hidden', on !== true);
+      if (chatSeen()) readAll();
+      // S-2946 (A7): com o app na bandeja a prévia da minha própria tela não precisa tocar (quem assiste não muda nada)
+      if (local) { const v = local.tile.video; if (on !== true) v.pause(); else if (!local.tile.el.classList.contains('preview-off')) v.play().catch(() => {}); }
+      if (on === true) chatWake();
+    };
     listen('visible', ({ payload }) => shown(payload));
     invoke('is_visible').then(shown).catch(() => {}); // aberto com o Windows já nasce escondido na bandeja
     listen('quit', () => { leaveAll(); invoke('quit_now'); });

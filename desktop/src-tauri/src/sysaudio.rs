@@ -5,10 +5,15 @@
 // áudio no serviço de áudio dele (msedgewebview2 --utility-sub-type=audio), neto deste exe. Medido no S-1354: o
 // Windows NÃO liga esse neto à árvore deste exe (excluindo o próprio app a voz vazava inteira), mas liga à árvore
 // do processo principal do WebView2 (filho direto deste exe). Então o alvo é esse filho.
-// Sai PCM 16 bits, 48 kHz, estéreo, em blocos de 20 ms pelo canal do Tauri; a página monta a faixa.
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+// Sai PCM 16 bits, 48 kHz, estéreo; a página monta a faixa.
+// S-2946 (1.9.9): antes cada bloco de 20 ms ia para a página pelo canal do Tauri (1 script + 1 pedido por bloco, 50 de
+// cada por segundo, atravessando o processo principal do WebView2): medido, só isso custava ~40% de um núcleo com a tela
+// parada. Agora a captura junta o som num único buffer e a PÁGINA puxa (sys_audio_pull) o que juntou, >= 60 ms por vez:
+// ~16 pedidos por segundo, sem script, e 1 cópia só (da captura para o buffer).
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use tauri::ipc::{Channel, InvokeResponseBody};
 use windows::core::{implement, Interface, Ref, Result};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
@@ -29,7 +34,18 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
 }
 
 const RATE: u32 = 48_000;
-const CHUNK: usize = (RATE as usize / 50) * 4; // 20 ms de estéreo 16 bits
+const MS: usize = (RATE as usize / 1000) * 4; // bytes de 1 ms de estéreo 16 bits
+const MIN_PULL: usize = 60 * MS; // a página recebe pelo menos 60 ms por pedido (ou o que houver depois de 250 ms)
+const CAP: usize = 400 * MS; // página lenta: guarda no máximo 400 ms e joga fora o mais velho
+const IDLE: u64 = 5000; // ninguém puxa há 5 s (página travou/fechou): a captura para sozinha
+
+static PIPE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static MORE: Condvar = Condvar::new();
+static PULLED: AtomicU64 = AtomicU64::new(0); // quando a página puxou pela última vez (ms desde o início do app)
+fn now_ms() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 /// Processo principal do WebView2 deste app (msedgewebview2.exe filho direto deste exe).
 unsafe fn webview_pid() -> Option<u32> {
@@ -102,50 +118,88 @@ unsafe fn open() -> Result<(IAudioClient, IAudioCaptureClient, HANDLE)> {
     Ok((client, cap, ev))
 }
 
-fn run(gen: u32, out: Channel<InvokeResponseBody>, ready: std::sync::mpsc::Sender<std::result::Result<(), String>>) {
+fn run(gen: u32, ready: std::sync::mpsc::Sender<std::result::Result<(), String>>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let (client, cap, ev) = match open().and_then(|o| o.0.Start().map(|_| o)) {
             Ok(o) => o,
             Err(e) => { let _ = ready.send(Err(e.to_string())); CoUninitialize(); return; }
         };
+        PIPE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        PULLED.store(now_ms(), SeqCst);
         let _ = ready.send(Ok(()));
-        let mut buf: Vec<u8> = Vec::with_capacity(CHUNK * 2);
         'outer: while GEN.load(SeqCst) == gen {
             WaitForSingleObject(ev, 100); // sem nada tocando o Windows não manda pacote: a página completa com silêncio
+            if now_ms().saturating_sub(PULLED.load(SeqCst)) > IDLE {
+                let _ = GEN.compare_exchange(gen, gen + 1, SeqCst, SeqCst);
+                break;
+            }
+            let mut pipe = PIPE.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match cap.GetNextPacketSize() { Ok(0) => break, Ok(_) => {}, Err(_) => break 'outer }
                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                 if cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() { break 'outer; }
                 let n = frames as usize * 4;
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    buf.resize(buf.len() + n, 0);
+                    let len = pipe.len();
+                    pipe.resize(len + n, 0);
                 } else {
-                    buf.extend_from_slice(std::slice::from_raw_parts(data, n));
+                    pipe.extend_from_slice(std::slice::from_raw_parts(data, n));
                 }
                 let _ = cap.ReleaseBuffer(frames);
             }
-            while buf.len() >= CHUNK {
-                let rest = buf.split_off(CHUNK);
-                if out.send(InvokeResponseBody::Raw(std::mem::replace(&mut buf, rest))).is_err() { break 'outer; } // página fechou
+            if pipe.len() > CAP {
+                let cut = (pipe.len() - CAP) & !3; // sempre amostras inteiras (4 bytes)
+                pipe.drain(..cut);
             }
+            let enough = pipe.len() >= MIN_PULL;
+            drop(pipe);
+            if enough { MORE.notify_all(); }
         }
         let _ = client.Stop();
         let _ = CloseHandle(ev);
         CoUninitialize();
+        PIPE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        MORE.notify_all();
     }
 }
 
 /// Liga a captura do som do PC (sem o BAGRENATION). Responde só depois de abrir, para a página saber se deu.
+/// Devolve o número desta captura: a página passa esse número em cada sys_audio_pull.
 #[tauri::command]
-pub async fn sys_audio_start(on_chunk: Channel<InvokeResponseBody>) -> std::result::Result<(), String> {
+pub async fn sys_audio_start() -> std::result::Result<u32, String> {
     let gen = GEN.fetch_add(1, SeqCst) + 1;
+    MORE.notify_all();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || run(gen, on_chunk, tx));
-    rx.recv().map_err(|e| e.to_string())?
+    std::thread::spawn(move || run(gen, tx));
+    rx.recv().map_err(|e| e.to_string())??;
+    Ok(gen)
+}
+
+/// A página chama em laço: espera juntar >= 60 ms de som (no máximo 250 ms; sem som tocando volta vazio) e devolve
+/// os bytes crus. Erro "fim" = esta captura acabou (parou ou outra começou).
+#[tauri::command]
+pub async fn sys_audio_pull(gen: u32) -> std::result::Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        PULLED.store(now_ms(), SeqCst);
+        let end = Instant::now() + Duration::from_millis(250);
+        let mut pipe = PIPE.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if GEN.load(SeqCst) != gen { return Err("fim".to_string()); }
+            if pipe.len() >= MIN_PULL { break; }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() { break; }
+            pipe = MORE.wait_timeout(pipe, left.min(Duration::from_millis(50))).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        PULLED.store(now_ms(), SeqCst);
+        Ok(tauri::ipc::Response::new(std::mem::take(&mut *pipe)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub fn sys_audio_stop() {
     GEN.fetch_add(1, SeqCst);
+    MORE.notify_all();
 }

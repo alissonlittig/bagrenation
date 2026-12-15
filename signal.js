@@ -61,7 +61,10 @@
       dc.onclose = () => this.shut(false);
       dc.onerror = () => {};
     }
-    send(obj) { if (this.open) this.dc.send(JSON.stringify(obj)); }
+    send(obj) { // B9 (S-2946): canal fechando lança InvalidStateError e abortava a manutenção inteira de quem chamou
+      if (!this.open || !this.dc || this.dc.readyState !== 'open') return;
+      try { this.dc.send(JSON.stringify(obj)); } catch { /* fechou entre o teste e o envio */ }
+    }
     afterShut() {
       clearTimeout(this.timer);
       const was = this.open;
@@ -80,9 +83,19 @@
         this.announced = true;
         this.emit('stream', s);
       };
+      // B3 (S-2946): a mídia não tinha prazo nem tratava 'failed'. Se a resposta se perdia, a conexão ficava presa para
+      // sempre e a tela do amigo ficava preta em "aguardando". Agora: 25 s sem conectar (ou falhou) = fecha e avisa;
+      // o app pede a tela de novo sozinho.
+      const fail = (why) => { if (this.closed) return; this.emit('error', new Error(why)); this.shut(true); };
+      this.timer = setTimeout(() => { if (this.pc.connectionState !== 'connected') fail('a mídia não conectou em 25 s'); }, MediaConnection.WAIT);
+      this.pc.addEventListener('connectionstatechange', () => {
+        if (this.pc.connectionState === 'connected') clearTimeout(this.timer);
+        else if (this.pc.connectionState === 'failed') fail('a conexão de mídia falhou');
+      });
     }
-    async offer(stream, tf) {
+    async offer(stream, tf, prep) {
       for (const t of stream.getTracks()) this.pc.addTrack(t, stream);
+      if (prep) prep(this.pc); // ex.: ordem de codecs (setCodecPreferences) antes da oferta
       const o = await this.pc.createOffer();
       const desc = { type: 'offer', sdp: tf ? tf(o.sdp) : o.sdp };
       await this.pc.setLocalDescription(desc);
@@ -99,8 +112,9 @@
         this.sig({ a: desc.sdp });
       })().catch((err) => { this.emit('error', err); this.shut(true); });
     }
-    afterShut() { this.emit('close'); }
+    afterShut() { clearTimeout(this.timer); this.emit('close'); }
   }
+  MediaConnection.WAIT = 25000;
 
   class Peer extends Emitter {
     constructor(id) {
@@ -197,7 +211,7 @@
     call(id, stream, opts) {
       const c = new MediaConnection(this, id, rid());
       this.links.set(`${id}|m|${c.cid}`, c);
-      c.offer(stream, opts && opts.sdpTransform).catch((err) => { c.emit('error', err); c.shut(false); });
+      c.offer(stream, opts && opts.sdpTransform, opts && opts.prepare).catch((err) => { c.emit('error', err); c.shut(false); });
       return c;
     }
 
@@ -214,5 +228,6 @@
 
   Peer.setup = (url) => { lib.url = url; };
   Peer.pcConfig = pcConfig;
+  Peer.MediaConnection = MediaConnection; Peer.DataConnection = DataConnection; // S-2947: os testes ajustam o prazo e simulam falhas
   window.Peer = Peer;
 })();

@@ -1,6 +1,6 @@
 [package]
 name = "bagrenation"
-version = "1.9.8"
+version = "1.9.9"
 description = "BAGRENATION para PC"
 edition = "2021"
 
@@ -17,6 +17,9 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 serde_json = "1"
 sha2 = "0.10"
+# S-2946: repasse do áudio do Bagre DJ em streaming. Mesmas crates que o atualizador já traz (nada novo para baixar).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 webview2-com = "0.39"
 windows-core = "0.61"
 windows = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemInformation"] }
