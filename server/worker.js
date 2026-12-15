@@ -1291,6 +1291,11 @@ export class Server {
     if (!att.uid || (typeof d.q !== 'string' && !Array.isArray(d.ids))) return;
     const reply = (r) => ws.send(JSON.stringify({ t: 'ytres', n: d.n, list: r.list || [], label: r.label || '', err: r.err || '', needIds: r.needIds || '', more: r.more || 0, total: r.total || 0, link: r.link || '' }));
     if (Array.isArray(d.ids)) {
+      // S-2947 (D7 da auditoria): cada lista vale até 40 pedidos ao YouTube; sem limite, um cliente repetindo a mensagem
+      // gastava a cota de subpedidos do servidor. Relógio próprio (2 s), para não brigar com a busca por texto.
+      if (now - (att.yti || 0) < 2000) return reply({ err: 'Calma: uma playlist por vez.' });
+      att.yti = now;
+      ws.serializeAttachment(att);
       const ids = [...new Set(d.ids.filter((v) => typeof v === 'string' && YT_ID.test(v)))];
       const list = await this.oembedAll(ids);
       return reply(list.length ? { list, label: `uma playlist${ids.length > 40 ? ' (os 40 primeiros)' : ''}` } : { err: 'Nada nessa playlist toca fora do YouTube.' });
@@ -1396,7 +1401,13 @@ export class Server {
 
   remove(id, mediaJson) {
     const media = mediaJson ? JSON.parse(mediaJson) : null;
-    if (media) { this.sql.exec('DELETE FROM chunks WHERE id = ?', media.id); this.sql.exec('DELETE FROM media WHERE id = ?', media.id); }
+    // S-2947 (D3 da auditoria): a mensagem podia citar o arquivo de OUTRA mensagem (ou um avatar) e, ao ser apagada,
+    // levava o arquivo junto. Agora o arquivo só sai se não é avatar e nenhuma outra mensagem o usa.
+    if (media && /^[a-z0-9]{20}$/.test(String(media.id))) {
+      const m = this.sql.exec('SELECT av FROM media WHERE id = ?', media.id).toArray()[0];
+      const used = this.sql.exec('SELECT COUNT(*) AS n FROM msgs WHERE id != ? AND media LIKE ?', id, `%"id":"${media.id}"%`).one().n;
+      if (m && !m.av && !used) { this.sql.exec('DELETE FROM chunks WHERE id = ?', media.id); this.sql.exec('DELETE FROM media WHERE id = ?', media.id); }
+    }
     this.sql.exec('DELETE FROM msgs WHERE id = ?', id);
     this.broadcast({ t: 'del', id });
   }
@@ -1417,11 +1428,17 @@ export class Server {
     const max = av ? MAX_AV : MAX_FILE;
     if (!(av ? AV_MIME : MIME).has(mime)) return json({ error: 'tipo de arquivo não aceito (imagem, GIF ou vídeo mp4/webm)' }, 415, origin);
     if (Number(req.headers.get('Content-Length') || 0) > max) return json({ error: av ? 'imagem maior que 5 MB' : 'arquivo maior que 25 MB' }, 413, origin);
-    const buf = new Uint8Array(await req.arrayBuffer());
-    if (!buf.length) return json({ error: 'arquivo vazio' }, 400, origin);
-    if (buf.length > max) return json({ error: av ? 'imagem maior que 5 MB' : 'arquivo maior que 25 MB' }, 413, origin);
+    // S-2947 (D5 da auditoria): o envio conta ANTES de ler o corpo (antes contava depois: 10 envios de 25 MB ao mesmo
+    // tempo passavam todos pelo limite, estouravam os 128 MB e derrubavam o servidor com todo mundo dentro) e no máximo
+    // 3 corpos são lidos ao mesmo tempo (3 x 25 MB cabem com folga).
+    if ((this.upBusy || 0) >= 3) return json({ error: 'muitos envios ao mesmo tempo, tente de novo' }, 429, origin);
     recent.push(now);
     this.upAt.set(ip, recent);
+    this.upBusy = (this.upBusy || 0) + 1;
+    let buf;
+    try { buf = new Uint8Array(await req.arrayBuffer()); } finally { this.upBusy--; }
+    if (!buf.length) return json({ error: 'arquivo vazio' }, 400, origin);
+    if (buf.length > max) return json({ error: av ? 'imagem maior que 5 MB' : 'arquivo maior que 25 MB' }, 413, origin);
     const id = [...crypto.getRandomValues(new Uint8Array(20))].map((b) => 'abcdefghijklmnopqrstuvwxyz234567'[b & 31]).join('');
     this.ctx.storage.transactionSync(() => {
       for (let n = 0, off = 0; off < buf.length; n++, off += CHUNK) this.sql.exec('INSERT INTO chunks (id, n, data) VALUES (?, ?, ?)', id, n, buf.subarray(off, off + CHUNK));

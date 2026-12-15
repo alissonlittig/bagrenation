@@ -62,10 +62,11 @@ def main():
         assert pl["s1"]["fps"] == 60 and pl["s1"]["h"] == 1080 and 11.0e6 < pl["s1"]["bitrate"] < 11.4e6, pl["s1"]
         assert pl["s3"]["fps"] == 30 and pl["s3"]["h"] == 1080 and pl["s3"]["bitrate"] <= 8e6, pl["s3"]
         assert pl["s5"]["fps"] == 30 and pl["s5"]["h"] == 720 and pl["s5"]["scale"] == 1.5, pl["s5"]
-        assert pl["h3"]["fps"] == 60 and pl["h3"]["h"] == 1080 and pl["h3"]["bitrate"] == 8e6, pl["h3"]
-        assert pl["h6"]["fps"] == 60 and pl["h6"]["bitrate"] == 4e6, pl["h6"]
+        # S-2948 (1.9.10): a placa só atende UMA pessoa (as outras são codificadas no processador): o plano é o mesmo com ou sem placa
+        assert pl["h3"] == pl["s3"], (pl["h3"], pl["s3"])
+        assert pl["h6"]["fps"] == 30 and pl["h6"]["h"] == 720 and pl["h6"]["bitrate"] <= 4e6, pl["h6"]
         assert sum([pl["h6"]["bitrate"]] * 6) <= 24e6
-        step(f"A4: 1080p60 em software = {pl['s1']['bitrate'] / 1e6:.1f} Mb/s para 1; 3 assistindo = 30 fps; 5 = 720p30; com a placa, 3 = 60 fps a 8 Mb/s e 6 = 4 Mb/s cada (soma 24)")
+        step(f"A4: 1080p60 = {pl['s1']['bitrate'] / 1e6:.1f} Mb/s para 1; 3 assistindo = 30 fps; 5 = 720p30; 6 = {pl['h6']['bitrate'] / 1e6:.1f} Mb/s cada (soma até 24)")
 
         # ---- B9: enviar por canal fechando não lança ----
         r = a.evaluate("""() => { const c = Object.create(Peer.DataConnection.prototype); c.open = true; let sent = 0;

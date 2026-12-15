@@ -1,7 +1,7 @@
 {
   "name": "bagrenation-desktop",
   "private": true,
-  "version": "1.9.9",
+  "version": "1.9.10",
   "scripts": {
     "tauri": "tauri"
   },

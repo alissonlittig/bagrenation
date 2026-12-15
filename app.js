@@ -546,35 +546,60 @@
     return sdp;
   }
 
-  // S-2946 (1.9.9): codificador da tela. Cada pessoa assistindo tem a sua conexão e o navegador codifica o vídeo uma vez
-  // para cada uma. Medido na 1.9.8: VP8 em software (libvpx) em todas. Agora, se o PC tem codificador H.264 na placa de
-  // vídeo (mediaCapabilities diz "powerEfficient"), a oferta prefere H.264: a placa codifica e o processador folga.
-  // Se mesmo assim sair H.264 em software (OpenH264), volta ao padrão do navegador e chama todo mundo de novo.
-  const enc = { h264: false, soft: false, impl: '', hw: null, bad: 0 };
+  // S-2946/S-2947/S-2948 (1.9.10): codificador da tela. Cada pessoa assistindo tem a sua conexão e o navegador codifica o vídeo
+  // uma vez para cada uma. Medido na 1.9.8: VP8 em software (libvpx) em todas, ~180% de um núcleo em 1080p60 com
+  // movimento para UMA pessoa. Agora, ao compartilhar, o app pergunta ao navegador quais codecs a placa de vídeo
+  // codifica (mediaCapabilities: "powerEfficient"; neste notebook: H.264 High e VP9) e põe esses na frente da oferta.
+  // Quem assiste e não tem esses codecs cai no VP8 de sempre. Se mesmo assim sair codificador em software fora do
+  // VP8, volta ao padrão do navegador e chama a pessoa de novo.
+  // S-2948 (medido no Iris Xe): UMA transmissão pela placa em 1080p60 gasta metade do processador (224% -> 104% de um
+  // núcleo) com a mesma imagem; TRÊS ao mesmo tempo a placa não aguenta (59 a 133 ms por quadro) e a imagem cai para
+  // 640x360. Por isso só uma pessoa por vez recebe pela placa (hwPref); as outras seguem no VP8 como na 1.9.9.
+  // E só em 1080p ou mais (hwWorth): em 720p30 (2,5 Mb/s) o ganho é pequeno e a placa mandou a imagem um degrau menor
+  // (960x540 contra 1280x720 do VP8 no mesmo teste); ali fica tudo como na 1.9.9.
+  const hwWorth = () => !!local && target(local.stream.getVideoTracks()[0]).h >= 1080;
+  const enc = { gpu: false, pref: [], soft: false, impl: '', hw: null, bad: 0, size: '' };
   async function encProbe(track) {
-    enc.h264 = false; enc.bad = 0;
-    if (enc.soft || !navigator.mediaCapabilities || !navigator.mediaCapabilities.encodingInfo || !window.RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return;
+    enc.gpu = false; enc.pref = []; enc.bad = 0;
+    if (enc.soft || !navigator.mediaCapabilities || !navigator.mediaCapabilities.encodingInfo || !window.RTCRtpSender || !RTCRtpSender.getCapabilities || !window.RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return;
     const t = target(track);
+    const found = [];
     try {
-      const r = await navigator.mediaCapabilities.encodingInfo({ type: 'webrtc', video: { contentType: 'video/H264', width: t.w, height: t.h, bitrate: t.bitrate, framerate: t.fps } });
-      enc.h264 = !!(r && r.supported && r.powerEfficient);
-    } catch { enc.h264 = false; }
+      for (const c of RTCRtpSender.getCapabilities('video').codecs) {
+        const f = c.sdpFmtpLine || '';
+        if (!/^video\/(h264|vp9)$/i.test(c.mimeType) || /packetization-mode=0/.test(f) || /profile-id=[123]/.test(f)) continue;
+        const r = await navigator.mediaCapabilities.encodingInfo({ type: 'webrtc', video: { contentType: c.mimeType + (f ? `;${f}` : ''), width: t.w, height: t.h, bitrate: t.bitrate, framerate: t.fps } }).catch(() => null);
+        if (r && r.supported && r.powerEfficient) found.push(c);
+      }
+    } catch { /* navegador sem essa pergunta: fica o padrão */ }
+    found.sort((x, y) => Number(/vp9/i.test(x.mimeType)) - Number(/vp9/i.test(y.mimeType))); // H.264 antes do VP9: todo aparelho decodifica H.264 pela placa
+    enc.pref = found;
+    enc.gpu = found.length > 0;
   }
-  function encPrefer(pc) { // antes da oferta: H.264 na frente; o resto fica na ordem do navegador (quem não tem H.264 cai no VP8)
-    if (!enc.h264 || enc.soft) return;
+  function encPrefer(pc) { // antes da oferta: os codecs da placa na frente; o resto fica na ordem do navegador (VP8 primeiro)
+    if (!enc.gpu || enc.soft) return;
+    const prof = (c) => { const f = c.sdpFmtpLine || ''; const h = /profile-level-id=([0-9a-f]{4})/i.exec(f), v = /profile-id=(\d)/.exec(f), m = /packetization-mode=(\d)/.exec(f); return `${c.mimeType.toLowerCase()}|${h ? h[1].toLowerCase() : ''}|${v ? v[1] : ''}|${m ? m[1] : ''}`; };
     try {
-      const caps = RTCRtpReceiver.getCapabilities('video').codecs;
-      const rank = (c) => (/profile-level-id=42e01f/i.test(c.sdpFmtpLine || '') && /packetization-mode=1/.test(c.sdpFmtpLine || '') ? 0 : /profile-level-id=42/i.test(c.sdpFmtpLine || '') ? 1 : 2);
-      const h = caps.filter((c) => /h264/i.test(c.mimeType)).sort((x, y) => rank(x) - rank(y));
-      if (!h.length) return;
-      const order = [...h, ...caps.filter((c) => !/h264/i.test(c.mimeType))];
-      for (const tr of pc.getTransceivers()) if (tr.sender && tr.sender.track && tr.sender.track.kind === 'video' && tr.setCodecPreferences) tr.setCodecPreferences(order);
+      const recv = RTCRtpReceiver.getCapabilities('video').codecs;
+      const keys = enc.pref.map(prof);
+      const first = enc.pref.map((c) => recv.find((x) => prof(x) === prof(c)) || c); // mesmo perfil na lista de receber (o nível pode ser outro)
+      const order = [...first, ...recv.filter((x) => !keys.includes(prof(x)))];
+      for (const tr of pc.getTransceivers()) {
+        if (!tr.sender || !tr.sender.track || tr.sender.track.kind !== 'video' || !tr.setCodecPreferences) continue;
+        try { tr.setCodecPreferences(order); } catch { tr.setCodecPreferences([...enc.pref, ...recv.filter((x) => !keys.includes(prof(x)))]); }
+      }
     } catch (err) { console.warn('BAGRENATION: preferência de codec não aplicada', err); }
   }
   async function encCheck() { // a cada 6 s enquanto transmito: o codificador que saiu é mesmo o da placa?
     if (!local) return;
-    const e = [...peers.values()].find((x) => x.out && x.out.peerConnection && x.out.peerConnection.connectionState === 'connected');
-    if (!e) return;
+    const live = [...peers.values()].filter((x) => x.out && x.out.peerConnection && x.out.peerConnection.connectionState === 'connected');
+    if (!live.length) return;
+    const holder = live.find((x) => x.hwPref), want = enc.gpu && !enc.soft && hwWorth();
+    // ninguém na placa e vale a pena (quem recebia por ela saiu, ou a qualidade subiu para 1080p): a primeira pessoa
+    // passa para a placa; a qualidade baixou de 1080p: quem estava na placa volta ao VP8. Uma chamada nova, uma vez.
+    if (want && ![...peers.values()].some((x) => x.out && x.hwPref)) { callPeer(live[0]); return; }
+    if (!want && holder && enc.gpu && !enc.soft) { callPeer(holder); return; }
+    const e = holder || live[0];
     let o, codec = '';
     try {
       const st = await e.out.peerConnection.getStats();
@@ -584,12 +609,17 @@
     if (!o || !o.encoderImplementation || !o.framesEncoded) return;
     enc.impl = `${codec.replace('video/', '')} ${o.encoderImplementation}`;
     enc.hw = o.powerEfficientEncoder === true;
-    if (!enc.h264 || !/h264/i.test(codec)) return;
+    enc.size = `${o.frameWidth || 0}x${o.frameHeight || 0}`;
+    if (!enc.gpu || !e.hwPref || /vp8/i.test(codec)) return; // VP8 = quem assiste não tem os codecs da placa: é o padrão de sempre
+    // S-2948: a placa só codifica largura e altura PARES. Medido neste app: 853x480 e 720x405 (a rede apertou e o
+    // navegador encolheu a imagem) saem em software e voltam à placa sozinhos quando o tamanho fica par de novo.
+    // Tamanho ímpar é passageiro: não conta como falha (antes contava, e o app largava a placa até ser fechado).
+    if (!enc.hw && ((o.frameWidth | 0) % 2 || (o.frameHeight | 0) % 2)) return;
     enc.bad = enc.hw ? 0 : enc.bad + 1;
     if (enc.bad < 2) return;
-    console.warn('BAGRENATION: H.264 saiu em software; voltando ao codec padrão', o.encoderImplementation);
-    enc.soft = true; enc.h264 = false;
-    for (const x of peers.values()) if (x.out) callPeer(x);
+    console.warn('BAGRENATION: o codec da placa saiu em software; voltando ao codec padrão', codec, o.encoderImplementation);
+    enc.soft = true; enc.gpu = false; enc.pref = [];
+    callPeer(e);
     renderQuality();
   }
   setInterval(() => { if (local) encCheck(); }, 6000);
@@ -597,7 +627,8 @@
   function callPeer(e) {
     if (e.nowatch || !local || !withMe(e) || !peer || !peer.open || !e.conn || !e.conn.open) return;
     if (e.out) e.out.close();
-    const call = peer.call(e.id, local.stream, { sdpTransform: hifi, prepare: encPrefer });
+    e.hwPref = enc.gpu && !enc.soft && hwWorth() && ![...peers.values()].some((x) => x !== e && x.out && x.hwPref); // a placa atende uma pessoa por vez, em 1080p ou mais
+    const call = peer.call(e.id, local.stream, { sdpTransform: hifi, prepare: (pc) => { if (e.hwPref) encPrefer(pc); } });
     if (!call) return;
     e.out = call;
     const pc = call.peerConnection;
@@ -607,8 +638,8 @@
   }
 
   // S-2946 (1.9.9): o que cada pessoa recebe depende de quantas assistem. O envio somado tem teto (24 Mb/s) dividido
-  // entre elas; e quando o vídeo é codificado no processador (sem a placa), com 3 ou mais assistindo vai a 30 fps e
-  // com 5 ou mais a até 720p: três codificações de 1080p60 em software não cabem num notebook.
+  // entre elas; com 3 ou mais assistindo vai a 30 fps e com 5 ou mais a até 720p: três codificações de 1080p60 em
+  // software não cabem num notebook (e a placa só atende uma pessoa: as outras são codificadas no processador).
   const SEND_CAP = 24e6;
   function viewers() { let n = 0; for (const e of peers.values()) if (e.out) n++; return n; }
   function plan(track, count) {
@@ -616,10 +647,8 @@
     const n = Math.max(1, count || viewers());
     let { w, h, fps, scale } = q;
     let cut = '';
-    if (!enc.h264) {
-      if (n >= 3 && fps > 30) { fps = 30; cut = '30 fps'; }
-      if (n >= 5 && h > 720) { const k = h / 720; scale *= k; w = Math.round(w / k); h = 720; cut = '720p a 30 fps'; }
-    }
+    if (n >= 3 && fps > 30) { fps = 30; cut = '30 fps'; }
+    if (n >= 5 && h > 720) { const k = h / 720; scale *= k; w = Math.round(w / k); h = 720; cut = '720p a 30 fps'; }
     const want = Math.min(20e6, Math.max(1.5e6, w * h * fps * 0.09));
     const bitrate = Math.round(Math.max(1.5e6, Math.min(want, SEND_CAP / n)));
     return { w, h, fps, scale, bitrate, n, cut };
@@ -3190,8 +3219,8 @@
     // S-2943: a trilha de som da minha tela (o que vai) e o som das telas que chegam (trilha, elemento, bytes)
     shareAudio: () => { const t = local && local.stream.getAudioTracks()[0]; return t ? { src: pcAudio && pcAudio.track === t ? 'pc' : 'captura', state: t.readyState, enabled: t.enabled, pulls: pcAudio ? pcAudio.pulls : 0, bytes: pcAudio ? pcAudio.bytes : 0 } : null; },
     // S-2947: ganchos dos testes da 1.9.9 (codificador da tela, plano por espectador, chat zumbi, microfone)
-    enc: () => ({ h264: enc.h264, soft: enc.soft, impl: enc.impl, hw: enc.hw, viewers: viewers(), plan: plan(), sharing: !!local, tracks: local ? local.stream.getTracks().map((t) => `${t.kind}:${t.readyState}`) : [] }),
-    plan: (n, hw) => { const was = enc.h264; enc.h264 = !!hw; try { return plan(null, n); } finally { enc.h264 = was; } },
+    enc: () => ({ gpu: enc.gpu, pref: enc.pref.map((c) => `${c.mimeType} ${c.sdpFmtpLine || ''}`), soft: enc.soft, impl: enc.impl, hw: enc.hw, size: enc.size, hwPeers: [...peers.values()].filter((x) => x.out && x.hwPref).length, viewers: viewers(), plan: plan(), sharing: !!local, tracks: local ? local.stream.getTracks().map((t) => `${t.kind}:${t.readyState}`) : [] }),
+    plan: (n) => plan(null, n),
     chatZombie: () => { const w = chat.ws; chat.deaf = w; chat.rx = Date.now() - 61000; chatAlive(); return chat.ws !== w; },
     chatInfo: () => ({ open: chatOpen(), deafIsCurrent: !!chat.ws && chat.deaf === chat.ws, rxAgo: Date.now() - (chat.rx || 0), ok: sess.ok }),
     micInfo: () => ({ live: !!(voice.track && voice.track.readyState === 'live'), err: voice.err, inVoice }),
