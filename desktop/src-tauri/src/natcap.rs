@@ -43,6 +43,9 @@ static KEY: AtomicBool = AtomicBool::new(true); // alguém precisa de um quadro 
 static WANT_H: AtomicU32 = AtomicU32::new(1080); // altura máxima (0 = a da fonte)
 static WANT_FPS: AtomicU32 = AtomicU32::new(60);
 static WANT_BPS: AtomicU32 = AtomicU32::new(8_000_000);
+static ARR: AtomicU64 = AtomicU64::new(0); // quadros que o Windows entregou (medida)
+static T_COPY: AtomicU64 = AtomicU64::new(0); // µs gastos pegando/copiando quadros (medida)
+static T_ENC: AtomicU64 = AtomicU64::new(0); // µs gastos convertendo/entregando ao codificador (medida)
 const IDLE_ENC: u64 = 1500; // a página não puxa há 1,5 s: ninguém assiste pelo método novo, a placa para de codificar
 const IDLE_END: u64 = 20_000; // a página sumiu há 20 s: a captura acaba sozinha
 const PIPE_CAP: usize = 6 << 20; // página atrasada: passou disso, joga fora e recomeça num quadro inteiro
@@ -126,6 +129,7 @@ fn tex(g: &Gpu, w: u32, h: u32, fmt: windows::Win32::Graphics::Dxgi::Common::DXG
     t.ok_or_else(|| fail("textura"))
 }
 
+const POOL: i32 = 3; // S-3056: buffers da captura (com 2 o Windows entregava menos quadros com a placa ocupada)
 const RING: usize = 4; // quadros NV12 em rodízio: o codificador lê um enquanto o próximo é convertido
 struct Conv { src: ID3D11Texture2D, vp: ID3D11VideoProcessor, inv: ID3D11VideoProcessorInputView, outs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>, at: usize }
 unsafe fn conv(g: &Gpu, sw: u32, sh: u32, ow: u32, oh: u32, fps: u32) -> R<Conv> {
@@ -408,13 +412,18 @@ unsafe fn run_inner(gen: u32, kind: &str, id: i64, ready: &std::sync::mpsc::Send
     let g = gpu()?;
     let item = item_for(kind, id)?.0;
     let mut size = item.Size()?;
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&g.rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&g.rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, POOL, size)?;
     let ev = CreateEventW(None, false, false, None)?;
     let evv = ev.0 as usize;
-    pool.FrameArrived(&windows::Foundation::TypedEventHandler::new(move |_, _| { unsafe { let _ = SetEvent(HANDLE(evv as *mut _)); } Ok(()) }))?;
+    pool.FrameArrived(&windows::Foundation::TypedEventHandler::new(move |_, _| { ARR.fetch_add(1, SeqCst); unsafe { let _ = SetEvent(HANDLE(evv as *mut _)); } Ok(()) }))?;
     let session: GraphicsCaptureSession = pool.CreateCaptureSession(&item)?;
     let _ = session.SetIsCursorCaptureEnabled(true);
     let _ = session.SetIsBorderRequired(false); // Windows 11: sem a moldura amarela
+    // S-3056: o Windows segura a captura num intervalo mínimo entre quadros (medido: 14 quadros/s com a tela a 51);
+    // pedimos 1 ms (Windows 11 24H2+; versões antigas ignoram) e o ritmo fica com o fps escolhido no laço abaixo.
+    let min0 = session.MinUpdateInterval().map(|t| t.Duration).unwrap_or(-1);
+    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 });
+    let min1 = session.MinUpdateInterval().map(|t| t.Duration).unwrap_or(-1);
     let closed = Arc::new(AtomicBool::new(false));
     let c2 = closed.clone();
     let _ = item.Closed(&windows::Foundation::TypedEventHandler::new(move |_, _| { c2.store(true, SeqCst); Ok(()) })); // janela fechou
@@ -449,13 +458,14 @@ unsafe fn run_inner(gen: u32, kind: &str, id: i64, ready: &std::sync::mpsc::Send
         }
         enc.rate(WANT_BPS.load(SeqCst));
         // pega o quadro mais novo da captura (os mais velhos são descartados)
+        let tc = Instant::now();
         let mut latest = None;
         while let Ok(f) = pool.TryGetNextFrame() { latest = Some(f); }
         if let Some(f) = latest {
             let cs = f.ContentSize()?;
             if cs.Width != size.Width || cs.Height != size.Height { // janela mudou de tamanho: tudo novo no tamanho novo
                 size = SizeInt32 { Width: cs.Width.max(2), Height: cs.Height.max(2) };
-                pool.Recreate(&g.rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+                pool.Recreate(&g.rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, POOL, size)?;
                 drop(enc);
                 let (nw, nh) = out_size(size.Width as u32, size.Height as u32, maxh);
                 ow = nw; oh = nh;
@@ -470,6 +480,7 @@ unsafe fn run_inner(gen: u32, kind: &str, id: i64, ready: &std::sync::mpsc::Send
             frames += 1;
             let _ = f.Close();
         }
+        T_COPY.fetch_add(tc.elapsed().as_micros() as u64, SeqCst);
         let snap = SNAP.load(SeqCst);
         let active = now_ms().saturating_sub(LIVE.load(SeqCst)) < IDLE_ENC || snap;
         if active && !was_active { KEY.store(true, SeqCst); }
@@ -480,15 +491,20 @@ unsafe fn run_inner(gen: u32, kind: &str, id: i64, ready: &std::sync::mpsc::Send
         let fresh = frames > sent;
         // tela parada não gera quadro; quem acabou de chegar precisa de um inteiro: reenvia a última imagem
         if !(due && (fresh || (key && last_enc.elapsed() > Duration::from_millis(150)))) { continue; }
+        let te = Instant::now();
         let nv = blt(&g, &mut cv)?;
         let ts = t0.elapsed().as_nanos() as i64 / 100;
         match enc.feed(&nv, ts, 10_000_000 / fps as i64, key)? {
             true => { if key { KEY.store(false, SeqCst); } if snap { SNAP.store(false, SeqCst); } last_enc = Instant::now(); sent = frames; }
             false => { drops += 1; }
         }
+        T_ENC.fetch_add(te.elapsed().as_micros() as u64, SeqCst);
         if stat_at.elapsed() > Duration::from_secs(2) {
-            let fpsc = (frames - stat_f) as f64 / stat_at.elapsed().as_secs_f64();
-            set_stats(format!("{{\"enc\":{},\"w\":{ow},\"h\":{oh},\"sw\":{},\"sh\":{},\"fps\":{fps},\"capFps\":{:.1},\"bps\":{},\"drops\":{drops}}}", serde_json::to_string(&enc.name).unwrap_or_default(), size.Width, size.Height, fpsc, enc.bps));
+            let el = stat_at.elapsed().as_secs_f64();
+            let fpsc = (frames - stat_f) as f64 / el;
+            let arr = ARR.swap(0, SeqCst) as f64 / el;
+            let (tcp, ten) = (T_COPY.swap(0, SeqCst) as f64 / 10_000.0 / el, T_ENC.swap(0, SeqCst) as f64 / 10_000.0 / el); // % do tempo da thread
+            set_stats(format!("{{\"enc\":{},\"w\":{ow},\"h\":{oh},\"sw\":{},\"sh\":{},\"fps\":{fps},\"capFps\":{:.1},\"winFps\":{arr:.1},\"copyPct\":{tcp:.1},\"encPct\":{ten:.1},\"bps\":{},\"drops\":{drops},\"minUpd\":[{min0},{min1}]}}", serde_json::to_string(&enc.name).unwrap_or_default(), size.Width, size.Height, fpsc, enc.bps));
             stat_at = Instant::now(); stat_f = frames;
         }
     }
