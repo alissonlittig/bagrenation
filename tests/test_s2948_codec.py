@@ -74,9 +74,14 @@ def viewer(browser, url, name):
 
 def sees(pg, who):
     A.wait(pg, "[...document.querySelectorAll('.tile video')].some((v) => !v.closest('.is-local') && v.videoWidth > 0 && !v.paused)", 40000)
-    a = pg.evaluate(SEEN)
-    time.sleep(3)
-    b = pg.evaluate(SEEN)
+    # S-3059: na troca VP8 <-> placa o vídeo de quem assiste recomeça (currentTime e contador voltam a 0). Se a troca cai
+    # entre as 2 amostras a conta dá negativo sem a tela ter parado (falhava igual na 2.0.0); aí mede de novo, 1 vez.
+    for _ in range(2):
+        a = pg.evaluate(SEEN)
+        time.sleep(3)
+        b = pg.evaluate(SEEN)
+        if not (a and b and b["t"] < a["t"]):
+            break
     assert a and b and b["n"] > a["n"] + 20, f"{who}: a tela não anda: {a} -> {b}"
     return b
 
