@@ -379,7 +379,7 @@
   }
 
   // voice: só o canal de sempre, para a versão antiga (que não conhece vch) não tentar falar com outro canal
-  const hello = () => ({ t: 'hello', uid: myUid, name: myName, av: myAv, voice: inVoice && myVch === 'voz', vch: inVoice ? myVch : '', sharing: !!local, muted: voice.muted || !voice.track, deaf: voice.deaf, talking: voice.talking, cam: !!cam.track, camPaused: cam.paused, djh: DJH, djr: true }); // S-2777: djh = posso tocar o DJ (app de PC); djr = recebo o som do DJ pela call
+  const hello = () => ({ t: 'hello', uid: myUid, name: myName, av: myAv, voice: inVoice && myVch === 'voz', vch: inVoice ? myVch : '', sharing: !!local, muted: voice.muted || !voice.track, deaf: voice.deaf, talking: voice.talking, cam: !!cam.track, camPaused: cam.paused, djh: DJH, djr: true, tx: TXR }); // S-2777: djh = posso tocar o DJ (app de PC); djr = recebo o som do DJ pela call
   function send(e, msg) { if (e.conn && e.conn.open) e.conn.send(msg); }
   function broadcast(msg) { for (const e of peers.values()) send(e, msg); }
 
@@ -412,6 +412,7 @@
       }
       if (!e.sharing) { e.stopped = false; removeStream(e); }
       e.djh = d.djh === true; e.djr = d.djr === true;
+      e.tx = d.tx === true; // S-3007: sabe receber a transmissão única
       e.camCap = typeof d.cam === 'boolean'; // versão antiga não manda o campo: não recebe oferta de câmera
       e.camOn = d.cam === true && !!e.vch;
       e.camPaused = e.camOn && d.camPaused === true;
@@ -445,6 +446,8 @@
       if (!e.vpc || !d.c || typeof d.c !== 'object' || e.vq.length > 60) return;
       e.vq.push(d.c);
       voiceFlush(e);
+    } else if (d.t === 'tx') {
+      onTx(e, d);
     } else if (d.t === 'cam') {
       onCam(e, d);
     } else if (d.t === 'djx') {
@@ -592,9 +595,9 @@
   }
   async function encCheck() { // a cada 6 s enquanto transmito: o codificador que saiu é mesmo o da placa?
     if (!local) return;
-    const live = [...peers.values()].filter((x) => x.out && x.out.peerConnection && x.out.peerConnection.connectionState === 'connected');
+    const live = [...peers.values()].filter((x) => x.out && !x.out.tx && x.out.peerConnection && x.out.peerConnection.connectionState === 'connected'); // só quem está no método antigo
     if (!live.length) return;
-    const holder = live.find((x) => x.hwPref), want = enc.gpu && !enc.soft && hwWorth();
+    const holder = live.find((x) => x.hwPref), want = enc.gpu && !enc.soft && hwWorth() && !txHw();
     // ninguém na placa e vale a pena (quem recebia por ela saiu, ou a qualidade subiu para 1080p): a primeira pessoa
     // passa para a placa; a qualidade baixou de 1080p: quem estava na placa volta ao VP8. Uma chamada nova, uma vez.
     if (want && ![...peers.values()].some((x) => x.out && x.hwPref)) { callPeer(live[0]); return; }
@@ -624,10 +627,353 @@
   }
   setInterval(() => { if (local) encCheck(); }, 6000);
 
+  // ---------- transmissão única (S-3007, 2.0.0) ----------
+  // Até a 1.9.10 a tela ia como no Google Meet: uma conexão WebRTC de vídeo por pessoa assistindo, e o navegador
+  // CODIFICAVA o vídeo uma vez para cada uma (medido: 1080p60 para 3 amigos = 376% de um núcleo). Agora o app codifica
+  // a tela UMA vez (WebCodecs: H.264 pela placa de vídeo quando há; VP8 no processador como reserva) e manda os MESMOS
+  // quadros prontos a cada pessoa por um canal de dados ponto a ponto. Pessoa a mais = só o envio, sem codificar de
+  // novo. O som da tela vai como faixa de áudio na mesma conexão (como antes). Quem não tem o necessário (Firefox,
+  // Safari, versão antiga do app) ou cuja rede não acompanha continua recebendo pelo método antigo, sozinho.
+  // Desligar o método novo neste aparelho: localStorage txoff=1 ou ?tx=0 no endereço.
+  const TX_OFF = store('txoff') === '1' || /[?&]tx=0\b/.test(location.search);
+  const TX_PC = typeof RTCPeerConnection !== 'undefined';
+  const TXR = !TX_OFF && TX_PC && typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function' && typeof MediaStreamTrackGenerator === 'function'; // sei receber
+  const TXS = !TX_OFF && TX_PC && !MOB && typeof VideoEncoder === 'function' && typeof VideoFrame === 'function' && typeof MediaStreamTrackProcessor === 'function'; // sei enviar (o Android captura por outro caminho: segue no antigo)
+  const TXH = 17, TXM = 60000; // cabeçalho do quadro [tipo u8][nº u32][tamanho u32][tempo f64]; pedaço máximo por mensagem
+  const tx = { on: false, gen: 0, track: null, reader: null, enc: null, busy: false, codec: '', hw: false, soft: false, w: 0, h: 0, fps: 0, bitrate: 0, cfgAt: 0, cfgMsg: '',
+    k: 1, kAt: 0, key: true, keyAt: 0, encAt: 0, seq: 0, ts: 0, last: null, lastAt: 0, frames: 0, bytes: 0, drops: 0, fail: 0, fpsNow: 0, mbps: 0, statAt: 0, statF: 0, statB: 0 };
+  const txCan = (e) => tx.on && TXS && e.tx && !e.txBad;
+  const txOuts = () => [...peers.values()].filter((e) => e.out && e.out.tx && e.out.dc && e.out.dc.readyState === 'open');
+  const txHw = () => tx.on && tx.hw && txOuts().length > 0; // a placa já está codificando a transmissão única
+  function txKey() { tx.key = true; }
+  function txStart(track) { // a tela começou: guardo a captura; os quadros só são lidos enquanto alguém assiste pelo método novo
+    txStop();
+    if (!TXS || tx.fail >= 2) return;
+    tx.gen++;
+    Object.assign(tx, { on: true, track, key: true, seq: 0, k: 1, frames: 0, bytes: 0, drops: 0, statAt: performance.now(), statF: 0, statB: 0, fpsNow: 0, mbps: 0 });
+  }
+  // S-3009: só ler os quadros da captura já custa (medido no app de PC, 1080p60, uma pessoa no método antigo: 209% de um
+  // núcleo com a leitura ligada, 112% sem ela). A leitura liga com a primeira pessoa no método novo e desliga com a última.
+  function txRead() {
+    if (!tx.on || tx.reader || !tx.track) return;
+    let proc;
+    try { proc = new MediaStreamTrackProcessor({ track: tx.track, maxBufferSize: 2 }); } catch (err) { txGiveUp(err); return; }
+    const gen = tx.gen, reader = tx.reader = proc.readable.getReader();
+    (async () => {
+      for (;;) {
+        let r;
+        try { r = await reader.read(); } catch { break; }
+        if (r.done) break;
+        if (tx.gen !== gen || tx.reader !== reader) { r.value.close(); break; }
+        if (tx.last) tx.last.close();
+        tx.last = r.value; tx.lastAt = performance.now();
+        txEncode(tx.last, tx.lastAt);
+      }
+    })();
+  }
+  function txRest() { // ninguém no método novo: paro de ler a captura e solto o codificador
+    if (tx.reader) { tx.reader.cancel().catch(() => {}); tx.reader = null; }
+    if (tx.enc) { try { tx.enc.close(); } catch { /* já fechado */ } tx.enc = null; }
+    if (tx.last) { tx.last.close(); tx.last = null; }
+  }
+  function txStop() {
+    tx.gen++; tx.on = false; tx.track = null;
+    txRest();
+    tx.codec = ''; tx.cfgMsg = ''; tx.busy = false;
+  }
+  function txWant(fw, fh) { // tamanho (par: a placa só codifica par), fps e taxa do codificador único
+    const r = RES[qRes], s = r && fh > r.h ? fh / r.h : 1;
+    const w = Math.max(2, Math.round(fw / s) & ~1), h = Math.max(2, Math.round(fh / s) & ~1);
+    const want = Math.min(20e6, Math.max(1.5e6, w * h * qFps * 0.09));
+    return { w, h, fps: qFps, bitrate: Math.round(Math.max(1e6, Math.min(want, SEND_CAP / Math.max(1, viewers())) * tx.k)) };
+  }
+  async function txConfigure(q) {
+    tx.busy = true;
+    const gen = tx.gen;
+    try {
+      if (tx.enc) { try { tx.enc.close(); } catch { /* já fechado */ } tx.enc = null; }
+      const base = { width: q.w, height: q.h, framerate: q.fps, bitrate: q.bitrate, latencyMode: 'realtime' };
+      const lvl = q.w * q.h > 2100000 ? '33' : '2A';
+      const hw = { hardwareAcceleration: 'prefer-hardware', avc: { format: 'annexb' } };
+      const list = [];
+      if (!tx.soft) list.push({ codec: `avc1.6400${lvl}`, ...hw, bitrateMode: 'constant' }, { codec: `avc1.6400${lvl}`, ...hw }, { codec: `avc1.42E0${lvl}`, ...hw });
+      list.push({ codec: 'vp8', bitrateMode: 'constant' }, { codec: 'vp8' }, { codec: `avc1.42E0${lvl}`, avc: { format: 'annexb' } });
+      for (const c of list) {
+        const cfg = { ...base, ...c };
+        const s = await VideoEncoder.isConfigSupported(cfg).catch(() => null);
+        if (tx.gen !== gen) return;
+        if (!s || !s.supported) continue;
+        const enc = new VideoEncoder({ output: (chunk) => txOut(gen, chunk), error: (err) => txErr(gen, enc, err) });
+        enc.configure(cfg);
+        Object.assign(tx, { enc, codec: c.codec, hw: c.hardwareAcceleration === 'prefer-hardware', w: q.w, h: q.h, fps: q.fps, bitrate: q.bitrate, cfgAt: performance.now(), key: true, keyAt: 0,
+          cfgMsg: JSON.stringify({ c: c.codec, w: q.w, h: q.h }) });
+        return;
+      }
+      txGiveUp('nenhum codificador aceitou a configuração');
+    } catch (err) { txGiveUp(err); } finally { if (tx.gen === gen) tx.busy = false; }
+  }
+  function txErr(gen, enc, err) {
+    if (gen !== tx.gen || tx.enc !== enc) return;
+    console.warn('BAGRENATION: codificador único falhou', tx.codec, err);
+    tx.enc = null;
+    if (tx.hw && !tx.soft) { tx.soft = true; return; } // a placa falhou: o próximo quadro reconfigura no processador
+    txGiveUp(err);
+  }
+  function txGiveUp(why) { // sem codificador único neste PC: todo mundo volta ao método antigo
+    console.warn('BAGRENATION: transmissão única desligada nesta sessão', why);
+    tx.fail = 2;
+    txStop();
+    for (const e of peers.values()) if (e.out && e.out.tx) callPeer(e);
+  }
+  function txEncode(frame, now) {
+    if (!tx.on || tx.busy || !txOuts().length) return;
+    const q = txWant(frame.displayWidth, frame.displayHeight);
+    if (!tx.enc || tx.enc.state !== 'configured' || q.w !== tx.w || q.h !== tx.h || q.fps !== tx.fps) { txConfigure(q); return; }
+    if (Math.abs(q.bitrate - tx.bitrate) > tx.bitrate * 0.08 && now - tx.cfgAt > 2000) { // mudou o nº de pessoas ou a rede apertou: só a taxa
+      try { tx.enc.configure({ width: tx.w, height: tx.h, framerate: tx.fps, bitrate: q.bitrate, latencyMode: 'realtime', codec: tx.codec, ...(tx.hw ? { hardwareAcceleration: 'prefer-hardware' } : {}), ...(/^avc1/.test(tx.codec) ? { avc: { format: 'annexb' } } : {}) }); } catch { tx.enc = null; return; }
+      tx.bitrate = q.bitrate; tx.cfgAt = now; tx.key = true;
+    }
+    if (tx.enc.encodeQueueSize > 2) { tx.drops++; return; } // o codificador está atrasado: este quadro não entra na fila
+    const key = tx.key && now - tx.keyAt > 400;
+    if (!key && now - tx.encAt < 600 / tx.fps) return; // a captura entrega mais quadros que o fps escolhido (60 com 30 pedido): o excedente não é codificado
+    if (key) { tx.key = false; tx.keyAt = now; }
+    tx.encAt = now;
+    tx.ts = Math.max(tx.ts + 1, Math.round(now * 1000));
+    let f;
+    try { f = new VideoFrame(frame, { timestamp: tx.ts }); tx.enc.encode(f, { keyFrame: key }); } catch (err) { if (key) tx.key = true; console.warn('BAGRENATION: quadro não codificado', err); } finally { if (f) f.close(); }
+  }
+  function txOut(gen, chunk) { // um quadro pronto: o MESMO buffer vai para todas as pessoas
+    if (gen !== tx.gen) return;
+    const key = chunk.type === 'key', len = chunk.byteLength;
+    const buf = new Uint8Array(TXH + len), dv = new DataView(buf.buffer);
+    dv.setUint8(0, key ? 1 : 2); dv.setUint32(1, ++tx.seq); dv.setUint32(5, len); dv.setFloat64(9, chunk.timestamp);
+    chunk.copyTo(buf.subarray(TXH));
+    tx.frames++; tx.bytes += len;
+    for (const e of txOuts()) txSend(e, buf, key);
+  }
+  function txSend(e, buf, key) {
+    const o = e.out, dc = o.dc;
+    const lim = Math.max(400000, tx.bitrate / 8 * 0.6); // ~0,6 s de vídeo parado na fila = a rede desta pessoa não está acompanhando
+    if (o.skip) { // novo, ou atrasado: só volta num quadro-chave, com a fila baixa
+      if (!key || dc.bufferedAmount > lim / 2) { if (dc.bufferedAmount < lim / 4) txKey(); return; }
+      o.skip = false;
+    } else if (dc.bufferedAmount > lim) { o.skip = true; txSlow(e); return; }
+    try {
+      if (o.cfg !== tx.cfgMsg) { dc.send(tx.cfgMsg); o.cfg = tx.cfgMsg; }
+      for (let i = 0; i < buf.length; i += TXM) dc.send(buf.subarray(i, Math.min(buf.length, i + TXM)));
+      o.bytes += buf.length; o.frames++;
+    } catch (err) { console.warn('BAGRENATION: envio do quadro falhou; esta pessoa volta ao método antigo', err); e.txBad = 'slow'; callPeer(e); }
+  }
+  function txSlow(e) {
+    const now = Date.now(), o = e.out;
+    tx.drops++;
+    o.slow = o.slow.filter((t) => now - t < 30000); o.slow.push(now);
+    // a rede desta pessoa não acompanha nem com a taxa menor: ela volta ao método antigo, em que o navegador ajusta
+    // imagem e taxa só para ela (as outras seguem na transmissão única, com a taxa cheia de volta)
+    if (o.slow.length >= 4) { e.txBad = 'slow'; callPeer(e); return; }
+    tx.k = Math.max(0.5, tx.k * 0.8); tx.kAt = now;
+  }
+  setInterval(() => {
+    if (!tx.on) return;
+    const any = [...peers.values()].some((e) => e.out && e.out.tx);
+    if (tx.reader && !any) txRest(); else if (!tx.reader && any) txRead();
+    const now = performance.now();
+    if (tx.key && tx.last && now - tx.lastAt > 200) txEncode(tx.last, now); // tela parada e alguém precisa de um quadro inteiro (acabou de chegar)
+    if (now - tx.statAt < 2000) return;
+    tx.fpsNow = (tx.frames - tx.statF) * 1000 / (now - tx.statAt); tx.mbps = (tx.bytes - tx.statB) * 8 / (now - tx.statAt) / 1000;
+    tx.statAt = now; tx.statF = tx.frames; tx.statB = tx.bytes;
+    if (tx.k < 1 && Date.now() - tx.kAt > 10000) { tx.k = Math.min(1, tx.k * 1.15); tx.kAt = Date.now(); } // rede folgou: a taxa volta aos poucos
+  }, 250);
+  function txFlush(l) {
+    if (!l.peerConnection.remoteDescription) return;
+    for (const c of l.queue.splice(0)) l.peerConnection.addIceCandidate(c).catch(() => {});
+  }
+  function txCall(e) { // ofereço a transmissão única a esta pessoa: canal de dados (vídeo pronto) + faixa de som da tela
+    if (e.out) e.out.close();
+    e.hwPref = false;
+    const pc = new RTCPeerConnection(Peer.pcConfig());
+    const o = { tx: true, peerConnection: pc, cid: randomCode(10), queue: [], dc: null, skip: true, cfg: '', bytes: 0, frames: 0, slow: [], shut: false,
+      close() {
+        if (o.shut) return;
+        o.shut = true;
+        pc.onicecandidate = pc.onconnectionstatechange = null;
+        try { pc.close(); } catch { /* já fechada */ }
+        if (e.out === o) { e.out = null; tuneAll(); }
+      } };
+    e.out = o;
+    const dc = o.dc = pc.createDataChannel('tx', { ordered: true });
+    dc.binaryType = 'arraybuffer';
+    dc.onopen = () => { if (e.out === o) { txKey(); tuneAll(); } };
+    dc.onmessage = (ev) => { if (e.out === o && ev.data === 'k') { o.skip = true; txKey(); } }; // quem assiste pede um quadro inteiro
+    const audio = local.stream.getAudioTracks()[0];
+    if (audio) pc.addTransceiver(audio, { direction: 'sendonly', streams: [local.stream] });
+    pc.onicecandidate = (ev) => { if (ev.candidate && e.out === o) send(e, { t: 'tx', k: 'i', c: o.cid, i: ev.candidate.toJSON() }); };
+    pc.onconnectionstatechange = () => {
+      if (e.out !== o) return;
+      if (pc.connectionState === 'connected') tuneAll();
+      if (pc.connectionState === 'failed') o.close(); // quem assiste pede de novo ('want')
+    };
+    pc.createOffer()
+      .then((of) => pc.setLocalDescription({ type: 'offer', sdp: hifi(of.sdp) }))
+      .then(() => { if (e.out === o) send(e, { t: 'tx', k: 'o', c: o.cid, sdp: pc.localDescription.sdp }); })
+      .catch((err) => { console.warn('BAGRENATION: oferta da transmissão única falhou', err); if (e.out === o) { e.txBad = 'no'; callPeer(e); } });
+    txRead();
+  }
+  async function txAnswer(e, d) { // a pessoa está me mandando a tela dela pela transmissão única
+    if (e.stopped || !withMe(e)) { send(e, { t: 'tx', k: 'x', c: d.c }); return; } // mesma regra do método antigo (onCall)
+    if (!TXR) { send(e, { t: 'tx', k: 'no', c: d.c }); return; }
+    const pc = new RTCPeerConnection(Peer.pcConfig());
+    const gen = new MediaStreamTrackGenerator({ kind: 'video' });
+    const writer = gen.writable.getWriter();
+    const stream = new MediaStream([gen]);
+    let dec = null, cfg = null, need = 0, parts = [], head = null, wantKey = true, errs = 0, timer = 0;
+    const c = { tx: true, peerConnection: pc, cid: d.c, queue: [], dc: null, bytes: 0, frames: 0, w: 0, h: 0, codec: '', shut: false,
+      close() {
+        if (c.shut) return;
+        c.shut = true;
+        clearTimeout(timer);
+        pc.onicecandidate = pc.onconnectionstatechange = pc.ontrack = pc.ondatachannel = null;
+        if (c.dc) c.dc.onmessage = null;
+        if (dec && dec.state !== 'closed') { try { dec.close(); } catch { /* já fechado */ } }
+        writer.close().catch(() => {});
+        try { gen.stop(); pc.close(); } catch { /* já fechada */ }
+        if (e.call === c) { e.call = null; if (e.tile) e.tile.wait(true); }
+      } };
+    const prev = e.call;
+    e.call = c;
+    if (prev) prev.close();
+    const back = (m) => { if (c.dc && c.dc.readyState === 'open') { try { c.dc.send(m); } catch { /* fechando */ } } };
+    const fail = (why) => { // este aparelho não deu conta do método novo: peço o antigo
+      if (e.call !== c) return;
+      console.warn('BAGRENATION: transmissão única não funcionou aqui; pedindo o método antigo', why);
+      send(e, { t: 'tx', k: 'no', c: c.cid });
+      c.close();
+    };
+    const show = () => {
+      if (e.call !== c) return;
+      e.sharing = true; e.fails = 0;
+      if (!e.tile) e.tile = makeTile(e);
+      e.tile.attach(stream);
+      e.tile.wait(false);
+      renderPeople();
+      layout();
+    };
+    const onFrame = (f) => {
+      if (c.shut) { f.close(); return; }
+      c.frames++; c.w = f.displayWidth; c.h = f.displayHeight;
+      const done = () => { try { f.close(); } catch { /* o gerador já fechou */ } };
+      writer.write(f).then(done, done);
+    };
+    const mk = () => {
+      if (dec && dec.state !== 'closed') { try { dec.close(); } catch { /* já fechado */ } }
+      dec = new VideoDecoder({ output: onFrame, error: (err) => {
+        if (e.call !== c) return;
+        if (!c.frames || ++errs > 3) { fail(err); return; }
+        try { mk(); back('k'); } catch (er) { fail(er); }
+      } });
+      dec.configure({ codec: cfg.c, optimizeForLatency: true });
+      wantKey = true;
+    };
+    const feed = () => {
+      if (!dec || dec.state !== 'configured') return;
+      if (wantKey && !head.key) return; // depois de um erro ou de pular quadros: só volta num quadro inteiro
+      if (dec.decodeQueueSize > 12) { wantKey = true; back('k'); return; } // este aparelho atrasou: pula até o próximo quadro inteiro
+      wantKey = false;
+      let data = parts[0];
+      if (parts.length > 1) { data = new Uint8Array(head.len); let at = 0; for (const p of parts) { data.set(p, at); at += p.length; } }
+      try { dec.decode(new EncodedVideoChunk({ type: head.key ? 'key' : 'delta', timestamp: head.ts, data })); } catch { wantKey = true; back('k'); }
+    };
+    pc.ondatachannel = (ev) => {
+      const dc = c.dc = ev.channel;
+      dc.binaryType = 'arraybuffer';
+      show();
+      dc.onmessage = (m) => {
+        if (e.call !== c) return;
+        const data = m.data;
+        if (typeof data === 'string') { // configuração: codec e tamanho (chega antes do 1º quadro e a cada troca)
+          let j = null;
+          try { j = JSON.parse(data); } catch { return; }
+          if (!j || typeof j.c !== 'string' || !/^(avc1\.[0-9A-Fa-f]{6}|vp8|vp09\.[0-9.]{5,20})$/.test(j.c)) { fail('codec desconhecido'); return; }
+          cfg = j; c.codec = j.c;
+          try { mk(); } catch (err) { fail(err); }
+          return;
+        }
+        if (!timer) timer = setTimeout(() => { if (!c.frames) fail('sem imagem em 8 s'); }, 8000);
+        c.bytes += data.byteLength;
+        if (need > 0) { parts.push(new Uint8Array(data)); need -= data.byteLength; } else {
+          if (data.byteLength < TXH) return;
+          const dv = new DataView(data), type = dv.getUint8(0);
+          if (type !== 1 && type !== 2) { fail('quadro fora de ordem'); return; }
+          head = { key: type === 1, len: dv.getUint32(5), ts: dv.getFloat64(9) };
+          if (head.len > 8e6) { fail('quadro grande demais'); return; }
+          parts = [new Uint8Array(data, TXH)];
+          need = head.len - (data.byteLength - TXH);
+        }
+        if (need < 0) { fail('quadro corrompido'); return; }
+        if (need === 0) feed();
+      };
+    };
+    pc.ontrack = (ev) => { if (e.call === c && ev.track.kind === 'audio') stream.addTrack(ev.track); }; // som da tela
+    pc.onicecandidate = (ev) => { if (ev.candidate && e.call === c) send(e, { t: 'tx', k: 'i', c: c.cid, i: ev.candidate.toJSON() }); };
+    pc.onconnectionstatechange = () => { // igual ao método antigo: caiu = fecha e pede de novo
+      if (e.call !== c) return;
+      const st = pc.connectionState;
+      if (e.tile) e.tile.wait(st === 'disconnected' || st === 'failed');
+      if (st !== 'failed') return;
+      c.close();
+      e.wanted = Date.now();
+      send(e, { t: 'want' });
+      if (++e.fails === 2) toast(`A conexão direta com ${e.name} não fechou. Redes muito restritas (CGNAT, rede corporativa) podem bloquear.`, 8000);
+    };
+    try {
+      await pc.setRemoteDescription({ type: 'offer', sdp: d.sdp });
+      const a = await pc.createAnswer();
+      await pc.setLocalDescription({ type: 'answer', sdp: hifi(a.sdp) });
+      if (e.call !== c) return;
+      send(e, { t: 'tx', k: 'a', c: c.cid, sdp: pc.localDescription.sdp });
+      txFlush(c);
+    } catch (err) { fail(err); }
+  }
+  function onTx(e, d) {
+    if (typeof d.c !== 'string' || d.c.length > 24) return;
+    const out = e.out && e.out.tx && e.out.cid === d.c ? e.out : null;
+    const inn = e.call && e.call.tx && e.call.cid === d.c ? e.call : null;
+    if (d.k === 'i') {
+      const l = out || inn;
+      if (!l || !d.i || typeof d.i !== 'object' || l.queue.length > 60) return;
+      l.queue.push(d.i);
+      txFlush(l);
+      return;
+    }
+    if (d.k === 'no') { if (out) { e.txBad = 'no'; callPeer(e); } return; } // não sabe/não conseguiu: método antigo para esta pessoa
+    if (d.k === 'x') { if (out) out.close(); return; }
+    if (typeof d.sdp !== 'string' || d.sdp.length > 40000) return;
+    if (d.k === 'o') txAnswer(e, d);
+    else if (d.k === 'a' && out && out.peerConnection.signalingState === 'have-local-offer') {
+      out.peerConnection.setRemoteDescription({ type: 'answer', sdp: d.sdp })
+        .then(() => { if (e.out === out) txFlush(out); })
+        .catch((err) => { console.warn('BAGRENATION: resposta da transmissão única recusada', err); if (e.out === out) { e.txBad = 'no'; callPeer(e); } });
+    }
+  }
+
+  // S-3009 (2.0.0), medido no app de PC (de um núcleo, tela em movimento): com UMA pessoa assistindo o método antigo é o
+  // mais leve (1080p60 pela placa: 112%; transmissão única: 140 a 171%, porque ler os quadros e mandar pelo canal de dados
+  // custa mais que o envio de vídeo do navegador). Com TRÊS a conta vira: 382% e 30 fps no antigo contra 289% e 55 fps
+  // na única. Regra: uma pessoa só na call para assistir = método antigo, igual à 1.9.10; havendo duas ou mais, todas
+  // vão para a transmissão única (quem estava sozinha vem junto) e ficam nela até parar de assistir.
+  function txSolo(e) {
+    for (const x of peers.values()) if (x !== e && (x.out || (!x.nowatch && withMe(x) && x.conn && x.conn.open))) return false;
+    return true;
+  }
   function callPeer(e) {
     if (e.nowatch || !local || !withMe(e) || !peer || !peer.open || !e.conn || !e.conn.open) return;
+    if (txCan(e) && !txSolo(e)) {
+      for (const x of peers.values()) if (x !== e && x.out && !x.out.tx && txCan(x)) txCall(x); // quem assistia sozinho pelo método antigo vem junto: uma codificação só para todos
+      txCall(e);
+      return;
+    }
     if (e.out) e.out.close();
-    e.hwPref = enc.gpu && !enc.soft && hwWorth() && ![...peers.values()].some((x) => x !== e && x.out && x.hwPref); // a placa atende uma pessoa por vez, em 1080p ou mais
+    e.hwPref = enc.gpu && !enc.soft && hwWorth() && !txHw() && ![...peers.values()].some((x) => x !== e && x.out && x.hwPref); // a placa atende uma pessoa por vez, em 1080p ou mais (e fica com a transmissão única quando ela está na placa)
     const call = peer.call(e.id, local.stream, { sdpTransform: hifi, prepare: (pc) => { if (e.hwPref) encPrefer(pc); } });
     if (!call) return;
     e.out = call;
@@ -645,10 +991,13 @@
   function plan(track, count) {
     const q = target(track || (local && local.stream.getVideoTracks()[0]));
     const n = Math.max(1, count || viewers());
+    // S-3007: os cortes (30 fps com 3, 720p com 5) só contam quem está no método antigo, em que cada pessoa é uma
+    // codificação a mais; na transmissão única todo mundo recebe a qualidade escolhida.
+    const nc = count || [...peers.values()].filter((e) => e.out && !e.out.tx).length;
     let { w, h, fps, scale } = q;
     let cut = '';
-    if (n >= 3 && fps > 30) { fps = 30; cut = '30 fps'; }
-    if (n >= 5 && h > 720) { const k = h / 720; scale *= k; w = Math.round(w / k); h = 720; cut = '720p a 30 fps'; }
+    if (nc >= 3 && fps > 30) { fps = 30; cut = '30 fps'; }
+    if (nc >= 5 && h > 720) { const k = h / 720; scale *= k; w = Math.round(w / k); h = 720; cut = '720p a 30 fps'; }
     const want = Math.min(20e6, Math.max(1.5e6, w * h * fps * 0.09));
     const bitrate = Math.round(Math.max(1.5e6, Math.min(want, SEND_CAP / n)));
     return { w, h, fps, scale, bitrate, n, cut };
@@ -837,6 +1186,7 @@
     else local = { stream, tile: makeTile(null) };
     local.stream = stream;
     local.tile.attach(stream);
+    txStart(video); // S-3007: codificador único (quem não sabe receber por ele segue no método antigo)
     for (const e of peers.values()) callPeer(e);
     if (!swapping) broadcast(hello());
     renderShareUi();
@@ -864,7 +1214,8 @@
     l.stream.getTracks().forEach((t) => { meterDrop(t); t.stop(); });
     stopPcAudio();
     l.tile.el.remove();
-    for (const e of peers.values()) { e.nowatch = false; if (e.out) e.out.close(); }
+    for (const e of peers.values()) { e.nowatch = false; if (e.out) e.out.close(); if (e.txBad === 'slow') e.txBad = false; }
+    txStop();
     broadcast(hello());
     renderShareUi();
     renderPeople();
@@ -1540,6 +1891,14 @@
         }
       }
       if (!local) return;
+      if (tx.on && tx.frames && outs.some((x) => x.out.tx)) { // S-3007: o que o codificador único está mandando a todos
+        parts[0] = `${tx.w}×${tx.h}`;
+        parts[1] = `${Math.round(tx.fpsNow)} fps`;
+        if (tx.mbps > 0) parts.push(`${tx.mbps.toFixed(1).replace('.', ',')} Mb/s`);
+        checkBand(tx.k < 0.7, 0, plan());
+        if (tx.k < 0.7) parts.push('limitado pela rede');
+        tip = `Capturando ${s.width}×${s.height} a ${Math.round(s.frameRate || 0)} fps · codec ${tx.codec} (${tx.hw ? 'placa de vídeo' : 'processador'}) · codificado uma vez para todos`;
+      }
       parts.push(outs.length === 1 ? '1 pessoa assistindo' : `${outs.length} pessoas assistindo`);
       local.tile.stats(parts.join(' · '), tip);
     }
@@ -1565,6 +1924,14 @@
         e.bytes = inbound.bytesReceived; e.bytesAt = now;
         if (inbound.framesPerSecond !== undefined) parts.push(`${Math.round(inbound.framesPerSecond)} fps`);
         if (mbps > 0) parts.push(`${mbps.toFixed(1).replace('.', ',')} Mb/s`);
+      } else if (e.call.tx) { // S-3007: transmissão única: os números vêm do que chegou pelo canal de dados
+        const c = e.call, now = performance.now();
+        if (c.sAt) {
+          parts.push(`${Math.round((c.frames - c.sF) * 1000 / (now - c.sAt))} fps`);
+          const m = ((c.bytes - c.sB) * 8) / (now - c.sAt) / 1000;
+          if (m > 0) parts.push(`${m.toFixed(1).replace('.', ',')} Mb/s`);
+        }
+        c.sAt = now; c.sF = c.frames; c.sB = c.bytes;
       }
       if (rtt !== undefined) parts.push(`${Math.round(rtt * 1000)} ms`);
       e.tile.stats(parts.join(' · '));
@@ -3234,8 +3601,13 @@
     })),
     screen: async () => Promise.all([...peers.values()].map(async (e) => {
       const sum = async (c, kind) => { let n = 0; if (c && c.peerConnection) (await c.peerConnection.getStats()).forEach((r) => { if (r.kind === 'video' && r.type === kind) n += r.bytesSent || r.bytesReceived || 0; }); return n; };
-      return { name: e.name, out: !!e.out, call: !!e.call, sent: await sum(e.out, 'outbound-rtp'), got: await sum(e.call, 'inbound-rtp') };
+      return { name: e.name, out: !!e.out, call: !!e.call, sent: e.out && e.out.tx ? e.out.bytes : await sum(e.out, 'outbound-rtp'), got: e.call && e.call.tx ? e.call.bytes : await sum(e.call, 'inbound-rtp') };
     })),
+    // S-3007: transmissão única (codificador único + canal de dados): estado para o teste e para conferir no console
+    tx: () => ({ send: TXS, recv: TXR, on: tx.on, codec: tx.codec, hw: tx.hw, soft: tx.soft, w: tx.w, h: tx.h, fpsCfg: tx.fps, fps: Math.round(tx.fpsNow * 10) / 10, mbps: Math.round(tx.mbps * 100) / 100, bitrate: tx.bitrate, k: tx.k, frames: tx.frames, drops: tx.drops, fail: tx.fail,
+      out: [...peers.values()].filter((e) => e.out).map((e) => ({ name: e.name, tx: !!e.out.tx, open: !!(e.out.dc && e.out.dc.readyState === 'open'), frames: e.out.frames || 0, bytes: e.out.bytes || 0, buf: e.out.dc ? e.out.dc.bufferedAmount : 0, skip: !!e.out.skip, bad: e.txBad || '', hw: !!e.hwPref })),
+      in: [...peers.values()].filter((e) => e.call).map((e) => ({ name: e.name, tx: !!e.call.tx, codec: e.call.codec || '', frames: e.call.frames || 0, bytes: e.call.bytes || 0, w: e.call.w || 0, h: e.call.h || 0, vw: e.tile ? e.tile.video.videoWidth : 0, vh: e.tile ? e.tile.video.videoHeight : 0, audio: !!(e.tile && e.tile.video.srcObject && e.tile.video.srcObject.getAudioTracks().length) })) }),
+    txBad: (name, why) => { for (const e of peers.values()) if (e.name === name) { e.txBad = why || 'no'; if (local) callPeer(e); } }, // teste: força o método antigo para uma pessoa
     mic: () => (voice.track ? { ...voice.track.getSettings(), enabled: voice.track.enabled, levelDb: Math.round(voice.db), talking: voice.talking } : null),
     // S-1357: membros como o servidor do chat informou e "ausente automático" com prazo curto (teste)
     members: () => [...members.values()],

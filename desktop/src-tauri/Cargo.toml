@@ -1,6 +1,6 @@
 [package]
 name = "bagrenation"
-version = "1.9.10"
+version = "2.0.0"
 description = "BAGRENATION para PC"
 edition = "2021"
 

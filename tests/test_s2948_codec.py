@@ -56,6 +56,9 @@ SEEN = """() => { const v = [...document.querySelectorAll('.tile video')].find((
 
 def viewer(browser, url, name):
     pg = browser.new_context(viewport={"width": 1366, "height": 768}).new_page()
+    # S-3007 (2.0.0): este teste cobre o método ANTIGO (uma codificação por pessoa), que virou a reserva de quem não
+    # sabe receber a transmissão única; por isso quem assiste aqui entra com o método novo desligado (txoff).
+    pg.add_init_script("try { localStorage.setItem('bagrenation:txoff', '1'); } catch (e) {}")
     pg.set_default_timeout(30000)
     pg.goto(url)
     if pg.locator("#nameDlg").is_visible():
