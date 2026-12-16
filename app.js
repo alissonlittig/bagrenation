@@ -651,6 +651,7 @@
     if (!nat.on && (!TXS || tx.fail >= 2)) return; // S-3054: com a captura nativa o navegador não codifica nada
     tx.gen++;
     Object.assign(tx, { on: true, track, key: true, seq: 0, k: 1, frames: 0, bytes: 0, drops: 0, statAt: performance.now(), statF: 0, statB: 0, fpsNow: 0, mbps: 0 });
+    natCfgTx(); // S-3056: a placa pode ter mandado a config antes daqui (txStop acima a apagava e quem assiste ficava sem codec)
   }
   // S-3009: só ler os quadros da captura já custa (medido no app de PC, 1080p60, uma pessoa no método antigo: 209% de um
   // núcleo com a leitura ligada, 112% sem ela). A leitura liga com a primeira pessoa no método novo e desliga com a última.
@@ -1097,6 +1098,9 @@
     nat.wantKey = false;
     try { d.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ts, data })); } catch { nat.wantKey = true; }
   }
+  function natCfgTx() { // a config da placa (codec e tamanho) vira a config da transmissão única
+    if (nat.on && nat.cfg) Object.assign(tx, { cfgMsg: JSON.stringify({ c: nat.cfg.c, w: nat.cfg.w, h: nat.cfg.h }), codec: nat.cfg.c, hw: true, soft: false, w: nat.cfg.w, h: nat.cfg.h });
+  }
   function natChunk(u8) {
     if (u8.length < 2) return;
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -1105,7 +1109,7 @@
     if (n) {
       const txt = new TextDecoder().decode(u8.subarray(2, 2 + n));
       try { nat.cfg = JSON.parse(txt); } catch { nat.cfg = null; }
-      if (nat.cfg) Object.assign(tx, { cfgMsg: JSON.stringify({ c: nat.cfg.c, w: nat.cfg.w, h: nat.cfg.h }), codec: nat.cfg.c, hw: true, soft: false, w: nat.cfg.w, h: nat.cfg.h });
+      natCfgTx();
     }
     const outs = txOuts();
     while (o + TXH <= u8.length) {
@@ -1119,9 +1123,8 @@
     }
   }
   async function natRun() { // laço que puxa os quadros prontos do app (um por vez; para sozinho ao parar de compartilhar)
-    if (!nat.on || nat.pulling) return;
-    nat.pulling = true;
-    const gen = nat.gen;
+    if (!nat.on || nat.pulling === nat.gen) return;
+    const gen = nat.pulling = nat.gen; // S-3056: marca por captura (a marca da captura anterior não segura a nova)
     try {
       while (nat.on && nat.gen === gen) {
         const live = natLive();
@@ -1140,7 +1143,7 @@
         nat.pulls++; nat.bytes += u8.length;
         natChunk(u8);
       }
-    } finally { if (nat.gen === gen) nat.pulling = false; }
+    } finally { if (nat.pulling === gen) nat.pulling = 0; }
   }
 
   // S-3009 (2.0.0), medido no app de PC (de um núcleo, tela em movimento): com UMA pessoa assistindo o método antigo é o
