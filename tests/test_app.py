@@ -132,7 +132,7 @@ def main():
               const wrap = (T) => ({ ...T, __spy: 1, core: { ...T.core, invoke: (c, x, o) => { window.__calls.push([c, x]); return T.core.invoke(c, x, o); } } });
               Object.defineProperty(window, '__TAURI__', { configurable: true, enumerable: true,
                 get: () => (v && v.core && !v.__spy ? (v = wrap(v)) : v), set: (T) => { v = T; } }); })()""")
-            a.evaluate(f"location.search = '?servidor={SRV}'")
+            a.evaluate(f"location.search = '?servidor={SRV}&nat=0'")  # S-3056: caminho da 2.0 (reserva)
             wait(a, "document.readyState === 'complete' && location.search.includes('servidor') && window.__calls.some(([c]) => c === 'is_visible')", 20000)
             expect(a.locator("html")).to_have_class("is-app app-hidden")
             if a.locator("#nameDlg").is_visible():

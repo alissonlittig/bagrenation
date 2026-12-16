@@ -143,7 +143,7 @@ def main():
             browser = p.chromium.launch(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", "--mute-audio",
                                               "--autoplay-policy=no-user-gesture-required"])
             srv = f"teste-dj-{secrets.token_hex(3)}"
-            a.evaluate(f"location.search = '?servidor={srv}'")
+            a.evaluate(f"location.search = '?servidor={srv}&nat=0'")  # S-3056: caminho da 2.0 (reserva); a captura nativa tem o test_s3054_nativo
             A.wait(a, "document.readyState === 'complete' && location.search.includes('servidor')", 20000)
             time.sleep(1)
             T.app_name(a)

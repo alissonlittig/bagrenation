@@ -99,7 +99,7 @@ def main():
             A.wait(a, "!!window.__TAURI__ && document.readyState === 'complete'", 20000)
             a.add_init_script(FAKE)
             srv = f"teste-codec-{secrets.token_hex(3)}"
-            a.evaluate(f"location.search = '?servidor={srv}'")
+            a.evaluate(f"location.search = '?servidor={srv}&nat=0'")  # S-3056: caminho da 2.0 (reserva); a captura nativa tem o test_s3054_nativo
             A.wait(a, "document.readyState === 'complete' && location.search.includes('servidor') && !!window.__fakeGdm", 20000)
             time.sleep(1)
             if a.locator("#nameDlg").is_visible():

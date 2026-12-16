@@ -168,7 +168,7 @@ def main():
 
             # 1) servidor aberto de teste (como o BAGRENATION de sempre)
             srv = f"teste-som-{secrets.token_hex(3)}"
-            a.evaluate(f"location.search = '?servidor={srv}'")
+            a.evaluate(f"location.search = '?servidor={srv}&nat=0'")  # S-3056: caminho da 2.0 (reserva); a captura nativa tem o test_s3054_nativo
             A.wait(a, "document.readyState === 'complete' && location.search.includes('servidor')", 20000)
             time.sleep(1)
             app_name(a)
@@ -185,7 +185,7 @@ def main():
             pid_srv = "p-" + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(16))
             a.evaluate("""(id) => { localStorage.setItem('bagrenation:mk:' + id, JSON.stringify({ name: 'Teste som S-2943', icon: '' }));
               const l = JSON.parse(localStorage.getItem('bagrenation:servers') || '[]'); l.push({ id, name: 'Teste som S-2943', icon: '' });
-              localStorage.setItem('bagrenation:servers', JSON.stringify(l)); localStorage.setItem('bagrenation:srv', id); location.search = '?servidor=' + id; }""", pid_srv)
+              localStorage.setItem('bagrenation:servers', JSON.stringify(l)); localStorage.setItem('bagrenation:srv', id); location.search = '?servidor=' + id + '&nat=0'; }""", pid_srv)
             A.wait(a, f"document.readyState === 'complete' && location.search.includes('{pid_srv}')", 20000)
             time.sleep(1)
             app_name(a)
