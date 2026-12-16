@@ -5,6 +5,7 @@
 
 mod djaudio;
 mod sysaudio;
+mod natcap;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{mpsc, OnceLock};
@@ -370,7 +371,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![set_keys, fullscreen, tray_state, notify, autostart, quit_now, is_visible, idle_secs, sysaudio::sys_audio_start, sysaudio::sys_audio_pull, sysaudio::sys_audio_stop, djaudio::dj_prepare, djaudio::dj_stats])
+        .invoke_handler(tauri::generate_handler![set_keys, fullscreen, tray_state, notify, autostart, quit_now, is_visible, idle_secs, sysaudio::sys_audio_start, sysaudio::sys_audio_pull, sysaudio::sys_audio_stop, natcap::nat_sources, natcap::nat_start, natcap::nat_pull, natcap::nat_cfg, natcap::nat_key, natcap::nat_snap, natcap::nat_stats, natcap::nat_stop, djaudio::dj_prepare, djaudio::dj_stats])
         // S-2946 (1.9.9): o Bagre DJ toca em streaming. A página pede https://djstream.localhost/<id> e o app repassa
         // o áudio do YouTube em pedaços (djaudio::serve), sem baixar a música inteira e sem gravar nada.
         .register_asynchronous_uri_scheme_protocol("djstream", |ctx, req, responder| {

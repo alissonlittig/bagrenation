@@ -642,19 +642,20 @@
   const TXH = 17, TXM = 60000; // cabeçalho do quadro [tipo u8][nº u32][tamanho u32][tempo f64]; pedaço máximo por mensagem
   const tx = { on: false, gen: 0, track: null, reader: null, enc: null, busy: false, codec: '', hw: false, soft: false, w: 0, h: 0, fps: 0, bitrate: 0, cfgAt: 0, cfgMsg: '',
     k: 1, kAt: 0, key: true, keyAt: 0, encAt: 0, seq: 0, ts: 0, last: null, lastAt: 0, frames: 0, bytes: 0, drops: 0, fail: 0, fpsNow: 0, mbps: 0, statAt: 0, statF: 0, statB: 0 };
-  const txCan = (e) => tx.on && TXS && e.tx && !e.txBad;
+  const txCan = (e) => tx.on && (TXS || nat.on) && e.tx && !e.txBad;
   const txOuts = () => [...peers.values()].filter((e) => e.out && e.out.tx && e.out.dc && e.out.dc.readyState === 'open');
   const txHw = () => tx.on && tx.hw && txOuts().length > 0; // a placa já está codificando a transmissão única
-  function txKey() { tx.key = true; }
+  function txKey() { tx.key = true; if (nat.on) natKey(); }
   function txStart(track) { // a tela começou: guardo a captura; os quadros só são lidos enquanto alguém assiste pelo método novo
     txStop();
-    if (!TXS || tx.fail >= 2) return;
+    if (!nat.on && (!TXS || tx.fail >= 2)) return; // S-3054: com a captura nativa o navegador não codifica nada
     tx.gen++;
     Object.assign(tx, { on: true, track, key: true, seq: 0, k: 1, frames: 0, bytes: 0, drops: 0, statAt: performance.now(), statF: 0, statB: 0, fpsNow: 0, mbps: 0 });
   }
   // S-3009: só ler os quadros da captura já custa (medido no app de PC, 1080p60, uma pessoa no método antigo: 209% de um
   // núcleo com a leitura ligada, 112% sem ela). A leitura liga com a primeira pessoa no método novo e desliga com a última.
   function txRead() {
+    if (nat.on) { natRun(); return; } // S-3054: os quadros vêm prontos do app
     if (!tx.on || tx.reader || !tx.track) return;
     let proc;
     try { proc = new MediaStreamTrackProcessor({ track: tx.track, maxBufferSize: 2 }); } catch (err) { txGiveUp(err); return; }
@@ -672,6 +673,7 @@
     })();
   }
   function txRest() { // ninguém no método novo: paro de ler a captura e solto o codificador
+    if (nat.on) return; // S-3054: o laço nativo se regula sozinho (prévia só com quadro inteiro)
     if (tx.reader) { tx.reader.cancel().catch(() => {}); tx.reader = null; }
     if (tx.enc) { try { tx.enc.close(); } catch { /* já fechado */ } tx.enc = null; }
     if (tx.last) { tx.last.close(); tx.last = null; }
@@ -775,6 +777,7 @@
   }
   setInterval(() => {
     if (!tx.on) return;
+    if (nat.on) natTune(); // S-3054: tamanho, fps e taxa pedidos à placa
     const any = [...peers.values()].some((e) => e.out && e.out.tx);
     if (tx.reader && !any) txRest(); else if (!tx.reader && any) txRead();
     const now = performance.now();
@@ -956,6 +959,190 @@
     }
   }
 
+  // ---------- captura e codificação NATIVAS no app de PC (S-3054, 2.1.0) ----------
+  // Até a 2.0 a tela era capturada pelo navegador (getDisplayMedia, o mesmo caminho do Google Meet) e codificada aqui na
+  // página: só ler os quadros da captura custava ~100% de um núcleo. Agora o app de PC captura (Windows Graphics Capture) e
+  // codifica (H.264 na placa de vídeo, Media Foundation) em Rust (natcap.rs), fora do navegador; a página só PUXA os
+  // quadros prontos e manda os mesmos bytes a todos pela transmissão única (txSend). Quem assiste não muda nada.
+  // A prévia de quem compartilha e quem só tem o método antigo recebem a imagem decodificada num gerador de faixa.
+  // Reserva: se a placa não codifica (ou deu erro), o app volta sozinho ao caminho da 2.0. Desligar neste PC: natoff=1 ou ?nat=0.
+  const NAT_OFF = store('natoff') === '1' || /[?&]nat=0\b/.test(location.search);
+  const NATS = !!DESK && !MOB && !NAT_OFF && TX_PC && typeof MediaStreamTrackGenerator === 'function' && typeof VideoDecoder === 'function';
+  const nat = { on: false, gen: 0, rgen: 0, fail: 0, info: null, cfg: null, src: null, track: null, writer: null, dec: null, decCfg: '', full: false, wantKey: true,
+    want: '', keyAt: 0, snapAt: 0, pulls: 0, bytes: 0, frames: 0, decoded: 0, lastErr: '' };
+  const natInv = (cmd, args) => DESK.core.invoke(cmd, args);
+  const natLive = () => [...peers.values()].some((e) => e.out); // alguém assistindo (por qualquer método)
+  const natOld = () => [...peers.values()].some((e) => e.out && !e.out.tx); // alguém no método antigo: precisa da imagem inteira decodificada
+  function natPick() { // escolha de tela ou janela, dentro do app (o seletor do navegador não entra mais)
+    return new Promise(async (resolve) => {
+      if (window.BAGRENATION && BAGRENATION.natSource) { resolve(BAGRENATION.natSource); return; } // teste e medida: fonte fixa
+      let list = [];
+      try { list = await natInv('nat_sources'); } catch (err) { resolve(null); return; }
+      const box = document.createElement('div');
+      box.className = 'nat-pick';
+      box.setAttribute('role', 'dialog');
+      box.setAttribute('aria-label', 'O que compartilhar');
+      box.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(5,2,12,.72)';
+      const card = document.createElement('div');
+      card.style.cssText = 'background:#160d28;color:#efe8ff;border:1px solid #3a2a5c;border-radius:14px;padding:16px;width:min(520px,92vw);max-height:80vh;overflow:auto;font:15px system-ui,sans-serif';
+      const h = document.createElement('div');
+      h.textContent = 'O que você quer compartilhar?';
+      h.style.cssText = 'font-weight:700;font-size:17px;margin-bottom:12px';
+      card.append(h);
+      const done = (v) => { box.remove(); document.removeEventListener('keydown', esc, true); resolve(v); };
+      const esc = (ev) => { if (ev.key === 'Escape') { ev.stopPropagation(); done('cancel'); } };
+      document.addEventListener('keydown', esc, true);
+      const group = (title, items) => {
+        if (!items.length) return;
+        const t = document.createElement('div');
+        t.textContent = title;
+        t.style.cssText = 'opacity:.7;font-size:13px;margin:12px 0 8px';
+        card.append(t);
+        for (const it of items) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = it.kind === 'monitor' ? `${it.name}${it.main ? ' (principal)' : ''} · ${it.w}x${it.h}` : it.name;
+          b.style.cssText = 'display:block;width:100%;text-align:left;min-height:44px;margin:0 0 8px;padding:10px 12px;border-radius:10px;border:1px solid #3a2a5c;background:#21143a;color:inherit;font:inherit;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+          b.addEventListener('click', () => done(it));
+          card.append(b);
+        }
+      };
+      group('Tela inteira', list.filter((x) => x.kind === 'monitor'));
+      group('Janela', list.filter((x) => x.kind === 'window'));
+      const c = document.createElement('button');
+      c.type = 'button';
+      c.textContent = 'Cancelar';
+      c.style.cssText = 'margin-top:8px;min-height:44px;padding:8px 16px;border-radius:10px;border:1px solid #3a2a5c;background:transparent;color:inherit;font:inherit;cursor:pointer';
+      c.addEventListener('click', () => done('cancel'));
+      card.append(c);
+      box.addEventListener('click', (ev) => { if (ev.target === box) done('cancel'); });
+      box.append(card);
+      document.body.append(box);
+      const first = card.querySelector('button');
+      if (first) first.focus();
+    });
+  }
+  function natQ() { // o que a página pede à placa: altura máxima, fps e taxa (mesma conta da transmissão única da 2.0)
+    const r = RES[qRes];
+    const w = nat.info ? nat.info.w : (r ? r.w : 1920), h = nat.info ? nat.info.h : (r ? r.h : 1080);
+    const want = Math.min(20e6, Math.max(1.5e6, w * h * qFps * 0.09));
+    const bps = Math.round(Math.max(1e6, Math.min(want, SEND_CAP / Math.max(1, viewers())) * tx.k));
+    return { h: r ? r.h : 0, fps: qFps, bps };
+  }
+  function natTune() {
+    if (!nat.on) return;
+    const q = natQ(), k = `${q.h}|${q.fps}|${q.bps}`;
+    if (k === nat.want) return;
+    nat.want = k;
+    tx.bitrate = q.bps; tx.fps = q.fps;
+    natInv('nat_cfg', q).catch(() => {});
+  }
+  function natKey() {
+    const now = performance.now();
+    if (now - nat.keyAt < 300) return;
+    nat.keyAt = now;
+    natInv('nat_key').catch(() => {});
+  }
+  async function natCapture() { // devolve { stream, surface } | 'cancel' | null (sem captura nativa: caminho antigo)
+    if (!NATS || nat.fail >= 2) return null;
+    const src = await natPick();
+    if (src === 'cancel') return 'cancel';
+    if (!src) return null;
+    natStop();
+    const q = natQ();
+    let info;
+    try { info = await natInv('nat_start', { kind: src.kind, id: src.id, h: q.h, fps: q.fps, bps: q.bps }); } catch (err) {
+      console.warn('BAGRENATION: captura nativa não abriu; usando a do navegador', err);
+      nat.fail++; nat.lastErr = String(err);
+      return null;
+    }
+    const gen = new MediaStreamTrackGenerator({ kind: 'video' });
+    Object.assign(nat, { on: true, gen: nat.gen + 1, rgen: info.gen, info, src, track: gen, writer: gen.writable.getWriter(), cfg: null, decCfg: '', wantKey: true, want: '', pulls: 0, bytes: 0, frames: 0, decoded: 0 });
+    nat.want = `${q.h}|${q.fps}|${q.bps}`;
+    tx.bitrate = q.bps; tx.fps = q.fps;
+    natRun();
+    return { stream: new MediaStream([gen]), surface: src.kind === 'window' ? 'window' : 'monitor' };
+  }
+  function natStop() {
+    if (!nat.on) return;
+    nat.on = false; nat.gen++;
+    natInv('nat_stop').catch(() => {});
+    if (nat.dec && nat.dec.state !== 'closed') { try { nat.dec.close(); } catch { /* já fechado */ } }
+    nat.dec = null;
+    if (nat.writer) nat.writer.close().catch(() => {});
+    if (nat.track) { try { nat.track.stop(); } catch { /* já parada */ } }
+    nat.writer = null; nat.track = null;
+  }
+  function natDecoder() { // imagem para a prévia e para quem está no método antigo
+    if (!nat.cfg || (nat.dec && nat.dec.state === 'configured' && nat.decCfg === nat.cfg.c)) return;
+    if (nat.dec && nat.dec.state !== 'closed') { try { nat.dec.close(); } catch { /* já fechado */ } }
+    const writer = nat.writer;
+    nat.dec = new VideoDecoder({
+      output: (f) => { nat.decoded++; if (!writer || nat.writer !== writer) { f.close(); return; } const done = () => { try { f.close(); } catch { /* já fechado */ } }; writer.write(f).then(done, done); },
+      error: (err) => { console.warn('BAGRENATION: prévia da tela não decodificou', err); nat.dec = null; nat.wantKey = true; },
+    });
+    nat.dec.configure({ codec: nat.cfg.c, optimizeForLatency: true });
+    nat.decCfg = nat.cfg.c; nat.wantKey = true;
+  }
+  function natLocal(data, key, ts) {
+    const full = natOld();
+    if (full && !nat.full) natKey(); // entrou alguém no método antigo: precisa de todos os quadros a partir de um inteiro
+    nat.full = full;
+    if (!full && !key) return; // só a prévia: basta o quadro inteiro (barato), a cada pedido
+    natDecoder();
+    const d = nat.dec;
+    if (!d || d.state !== 'configured') return;
+    if (nat.wantKey && !key) return;
+    if (d.decodeQueueSize > 6) { nat.wantKey = true; natKey(); return; }
+    nat.wantKey = false;
+    try { d.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ts, data })); } catch { nat.wantKey = true; }
+  }
+  function natChunk(u8) {
+    if (u8.length < 2) return;
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const n = dv.getUint16(0);
+    let o = 2 + n;
+    if (n) {
+      const txt = new TextDecoder().decode(u8.subarray(2, 2 + n));
+      try { nat.cfg = JSON.parse(txt); } catch { nat.cfg = null; }
+      if (nat.cfg) Object.assign(tx, { cfgMsg: JSON.stringify({ c: nat.cfg.c, w: nat.cfg.w, h: nat.cfg.h }), codec: nat.cfg.c, hw: true, soft: false, w: nat.cfg.w, h: nat.cfg.h });
+    }
+    const outs = txOuts();
+    while (o + TXH <= u8.length) {
+      const type = u8[o], len = dv.getUint32(o + 5), ts = dv.getFloat64(o + 9);
+      if (o + TXH + len > u8.length) break;
+      const frame = u8.subarray(o, o + TXH + len), key = type === 1;
+      tx.frames++; tx.bytes += len; nat.frames++;
+      for (const e of outs) txSend(e, frame, key);
+      natLocal(frame.subarray(TXH), key, ts);
+      o += TXH + len;
+    }
+  }
+  async function natRun() { // laço que puxa os quadros prontos do app (um por vez; para sozinho ao parar de compartilhar)
+    if (!nat.on || nat.pulling) return;
+    nat.pulling = true;
+    const gen = nat.gen;
+    try {
+      while (nat.on && nat.gen === gen) {
+        const live = natLive();
+        if (!live && performance.now() - nat.snapAt > 3000) { nat.snapAt = performance.now(); natInv('nat_snap').catch(() => {}); } // sem ninguém: só um quadro para a prévia
+        let b;
+        try { b = await natInv('nat_pull', { gen: nat.rgen, live }); } catch (err) {
+          if (nat.on && nat.gen === gen) { // a captura acabou (janela fechada, placa caiu): para de compartilhar
+            console.warn('BAGRENATION: captura nativa acabou', err);
+            nat.lastErr = String(err);
+            if (local) { stopShare(); toast('A transmissão da tela parou (a janela fechou ou a placa de vídeo falhou).', 6000); }
+          }
+          return;
+        }
+        if (!nat.on || nat.gen !== gen) return;
+        const u8 = b instanceof ArrayBuffer ? new Uint8Array(b) : new Uint8Array(b);
+        nat.pulls++; nat.bytes += u8.length;
+        natChunk(u8);
+      }
+    } finally { if (nat.gen === gen) nat.pulling = false; }
+  }
+
   // S-3009 (2.0.0), medido no app de PC (de um núcleo, tela em movimento): com UMA pessoa assistindo o método antigo é o
   // mais leve (1080p60 pela placa: 112%; transmissão única: 140 a 171%, porque ler os quadros e mandar pelo canal de dados
   // custa mais que o envio de vídeo do navegador). Com TRÊS a conta vira: 382% e 30 fps no antigo contra 289% e 55 fps
@@ -967,7 +1154,7 @@
   }
   function callPeer(e) {
     if (e.nowatch || !local || !withMe(e) || !peer || !peer.open || !e.conn || !e.conn.open) return;
-    if (txCan(e) && !txSolo(e)) {
+    if (txCan(e) && (nat.on || !txSolo(e))) { // S-3054: com a captura nativa até 1 pessoa vai pela transmissão única (a placa já codificou)
       for (const x of peers.values()) if (x !== e && x.out && !x.out.tx && txCan(x)) txCall(x); // quem assistia sozinho pelo método antigo vem junto: uma codificação só para todos
       txCall(e);
       return;
@@ -1055,6 +1242,7 @@
     band.n = 0; band.warned = ''; $('qWarn').hidden = true;
     renderQuality();
     if (!local) return;
+    natTune(); // S-3054
     const track = local.stream.getVideoTracks()[0];
     track.contentHint = $('hint').value;
     // applyConstraints troca o conjunto inteiro: na "fonte" o limite de tamanho sai
@@ -1142,8 +1330,11 @@
   async function share() {
     if (!CAN_SHARE) return;
     if (!inVoice) joinVoice(); // tela é dentro do canal de voz, como no Discord
-    let stream;
-    try {
+    let stream, natSurf = '';
+    const nr = await natCapture(); // S-3054: app de PC = captura e codificação nativas; sem elas, o caminho de sempre
+    if (nr === 'cancel') return;
+    if (nr) { stream = nr.stream; natSurf = nr.surface; } else if (nat.on) natStop();
+    if (!stream) try {
       stream = await capture();
     } catch (err) {
       // NotAllowedError = a pessoa cancelou a escolha: não é erro
@@ -1156,8 +1347,8 @@
     const video = stream.getVideoTracks()[0];
     let audio = stream.getAudioTracks()[0];
     // B4 da auditoria: saiu do canal com o seletor de tela aberto: a captura não pode ficar rodando sem ninguém ver
-    if (!video || !inVoice) { stream.getTracks().forEach((t) => t.stop()); return; }
-    const surface = video.getSettings().displaySurface;
+    if (!video || !inVoice) { stream.getTracks().forEach((t) => t.stop()); if (natSurf) natStop(); return; }
+    const surface = natSurf || video.getSettings().displaySurface;
     let leak = false; // som do sistema com risco de levar a voz do BAGRENATION junto
     let pcWhole = false; // S-2943: janela sem o som dela: vai o som do PC todo (sem o BAGRENATION)
     // S-2943 (1.9.8): o seletor do WebView2 158+ traz "Compartilhar áudio do sistema" (tela inteira) e "Compartilhar
@@ -1175,8 +1366,8 @@
         leak = !!audio && surface === 'monitor';
       }
     } else if (audio && surface === 'monitor' && !audio.getSettings().restrictOwnAudio) leak = true;
-    await encProbe(video);
-    if (!inVoice) { stream.getTracks().forEach((t) => t.stop()); if (pcAudio && pcAudio.track === audio) stopPcAudio(); return; } // B4
+    if (!natSurf) await encProbe(video);
+    if (!inVoice) { stream.getTracks().forEach((t) => t.stop()); if (pcAudio && pcAudio.track === audio) stopPcAudio(); if (natSurf) natStop(); return; } // B4
     video.contentHint = $('hint').value;
     video.addEventListener('ended', () => { if (local && local.stream === stream) stopShare(); });
     if (audio) { audio.contentHint = 'music'; audio.enabled = !audioMuted; }
@@ -1216,6 +1407,7 @@
     l.tile.el.remove();
     for (const e of peers.values()) { e.nowatch = false; if (e.out) e.out.close(); if (e.txBad === 'slow') e.txBad = false; }
     txStop();
+    natStop();
     broadcast(hello());
     renderShareUi();
     renderPeople();
@@ -3607,6 +3799,8 @@
     tx: () => ({ send: TXS, recv: TXR, on: tx.on, codec: tx.codec, hw: tx.hw, soft: tx.soft, w: tx.w, h: tx.h, fpsCfg: tx.fps, fps: Math.round(tx.fpsNow * 10) / 10, mbps: Math.round(tx.mbps * 100) / 100, bitrate: tx.bitrate, k: tx.k, frames: tx.frames, drops: tx.drops, fail: tx.fail,
       out: [...peers.values()].filter((e) => e.out).map((e) => ({ name: e.name, tx: !!e.out.tx, open: !!(e.out.dc && e.out.dc.readyState === 'open'), frames: e.out.frames || 0, bytes: e.out.bytes || 0, buf: e.out.dc ? e.out.dc.bufferedAmount : 0, skip: !!e.out.skip, bad: e.txBad || '', hw: !!e.hwPref })),
       in: [...peers.values()].filter((e) => e.call).map((e) => ({ name: e.name, tx: !!e.call.tx, codec: e.call.codec || '', frames: e.call.frames || 0, bytes: e.call.bytes || 0, w: e.call.w || 0, h: e.call.h || 0, vw: e.tile ? e.tile.video.videoWidth : 0, vh: e.tile ? e.tile.video.videoHeight : 0, audio: !!(e.tile && e.tile.video.srcObject && e.tile.video.srcObject.getAudioTracks().length) })) }),
+    // S-3054: captura nativa (fonte fixa para teste/medida: BAGRENATION.natSource = { kind: 'monitor', id: 0 })
+    nat: async () => ({ ok: NATS, on: nat.on, fail: nat.fail, err: nat.lastErr, info: nat.info, cfg: nat.cfg, pulls: nat.pulls, bytes: nat.bytes, frames: nat.frames, decoded: nat.decoded, full: nat.full, live: natLive(), rust: nat.on ? await natInv('nat_stats').then((t) => { try { return JSON.parse(t); } catch { return t; } }).catch(() => null) : null }),
     txBad: (name, why) => { for (const e of peers.values()) if (e.name === name) { e.txBad = why || 'no'; if (local) callPeer(e); } }, // teste: força o método antigo para uma pessoa
     mic: () => (voice.track ? { ...voice.track.getSettings(), enabled: voice.track.enabled, levelDb: Math.round(voice.db), talking: voice.talking } : null),
     // S-1357: membros como o servidor do chat informou e "ausente automático" com prazo curto (teste)
