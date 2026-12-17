@@ -30,7 +30,7 @@ from test_e2e import FAKE_SCREEN, ROOT, connected, launch, playing  # noqa: E402
 EXE = pathlib.Path(sys.argv[1])
 SHOTS = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
 PORT = 9333
-ARGS = ("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-timer-throttling "
+ARGS = ("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,AllowWgcScreenCapturer --disable-background-timer-throttling "
         "--disable-renderer-backgrounding --disable-backgrounding-occluded-windows --autoplay-policy=no-user-gesture-required "
         f"--remote-debugging-port={PORT} --use-fake-device-for-media-stream --auto-select-desktop-capture-source=Tela")  # "Tela inteira" do seletor (Windows em português), sem clicar
 errors = []

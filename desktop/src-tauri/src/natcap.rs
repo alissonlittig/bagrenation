@@ -6,13 +6,27 @@
 //   -> quadros prontos (Annex-B) numa fila. A página PUXA a fila (nat_pull, igual ao som do PC em sysaudio.rs) e manda os
 //   MESMOS bytes a todos pela transmissão única da 2.0 (canal de dados). Quem assiste não muda nada.
 // Sem codificador de hardware: nat_start devolve erro e a página volta ao caminho da 2.0 (reserva em software).
+// S-3064 (2.1.2): a moldura AMARELA que o Windows desenha em volta do que está sendo capturado.
+//   Windows 11 e Windows 10 20348+: a captura acima pede "sem moldura" (GraphicsCaptureAccess Borderless +
+//   IsBorderRequired=false). Windows 10 comum (19041-19045) não tem como tirar a moldura dessa captura, então a TELA
+//   INTEIRA vem pela Duplicação da Área de Trabalho (DXGI Desktop Duplication: sem moldura, também na placa; o cursor é
+//   desenhado por nós) e segue o mesmo conversor e codificador. JANELA no Windows 10 continua pela captura de antes
+//   (com moldura): recortar a janela da tela mostraria o que estiver por cima dela (conversa, outro programa).
+//   Decisão na hora, pela API presente no Windows (não pelo número da versão). BAGRE_NATCAP=dxgi|wgc força um dos dois.
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, GUID};
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Foundation::Metadata::ApiInformation;
+use windows::core::HSTRING;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource, IDXGISurface1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
+use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HICON, ICONINFO};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
@@ -111,10 +125,14 @@ pub fn nat_sources() -> serde_json::Value {
 
 // ---------- placa: dispositivo, captura, conversão ----------
 struct Gpu { dev: ID3D11Device, ctx: ID3D11DeviceContext, vdev: ID3D11VideoDevice, vctx: ID3D11VideoContext, rt: IDirect3DDevice }
-unsafe fn gpu() -> R<Gpu> {
+unsafe fn gpu(ad: Option<&IDXGIAdapter1>) -> R<Gpu> {
     let mut dev = None;
     let mut ctx = None;
-    D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+    let fl = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    match ad { // a duplicação exige o dispositivo na placa que liga a tela (notebook com 2 placas)
+        Some(a) => D3D11CreateDevice(&a.cast::<IDXGIAdapter>()?, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), fl, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?,
+        None => D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), fl, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?,
+    }
     let dev: ID3D11Device = dev.ok_or_else(|| fail("sem placa"))?;
     let ctx: ID3D11DeviceContext = ctx.ok_or_else(|| fail("sem contexto"))?;
     if let Ok(mt) = dev.cast::<ID3D11Multithread>() { let _ = mt.SetMultithreadProtected(true); } // o codificador usa o mesmo dispositivo em outra thread
@@ -122,8 +140,9 @@ unsafe fn gpu() -> R<Gpu> {
     Ok(Gpu { vdev: dev.cast()?, vctx: ctx.cast()?, dev, ctx, rt })
 }
 
-fn tex(g: &Gpu, w: u32, h: u32, fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, bind: u32) -> R<ID3D11Texture2D> {
-    let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: fmt, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: bind, CPUAccessFlags: 0, MiscFlags: 0 };
+fn tex(g: &Gpu, w: u32, h: u32, fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, bind: u32) -> R<ID3D11Texture2D> { tex_m(g, w, h, fmt, bind, 0) }
+fn tex_m(g: &Gpu, w: u32, h: u32, fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, bind: u32, misc: u32) -> R<ID3D11Texture2D> {
+    let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: fmt, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: bind, CPUAccessFlags: 0, MiscFlags: misc };
     let mut t = None;
     unsafe { g.dev.CreateTexture2D(&d, None, Some(&mut t))?; }
     t.ok_or_else(|| fail("textura"))
@@ -132,8 +151,10 @@ fn tex(g: &Gpu, w: u32, h: u32, fmt: windows::Win32::Graphics::Dxgi::Common::DXG
 const POOL: i32 = 3; // S-3056: buffers da captura (com 2 o Windows entregava menos quadros com a placa ocupada)
 const RING: usize = 4; // quadros NV12 em rodízio: o codificador lê um enquanto o próximo é convertido
 struct Conv { src: ID3D11Texture2D, vp: ID3D11VideoProcessor, inv: ID3D11VideoProcessorInputView, outs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>, at: usize }
-unsafe fn conv(g: &Gpu, sw: u32, sh: u32, ow: u32, oh: u32, fps: u32) -> R<Conv> {
-    let src = tex(g, sw, sh, DXGI_FORMAT_B8G8R8A8_UNORM, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32)?;
+unsafe fn conv(g: &Gpu, sw: u32, sh: u32, ow: u32, oh: u32, fps: u32, gdi: bool) -> R<Conv> {
+    // gdi: a duplicação não traz o cursor; ele é desenhado nesta textura pelo GDI (DrawIconEx)
+    let misc = if gdi { D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32 } else { 0 };
+    let src = tex_m(g, sw, sh, DXGI_FORMAT_B8G8R8A8_UNORM, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, misc)?;
     let rate = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
     let cd = D3D11_VIDEO_PROCESSOR_CONTENT_DESC { InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, InputFrameRate: rate, InputWidth: sw, InputHeight: sh, OutputFrameRate: rate, OutputWidth: ow, OutputHeight: oh, Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED };
     let en = g.vdev.CreateVideoProcessorEnumerator(&cd)?;
@@ -386,14 +407,209 @@ unsafe fn item_for(kind: &str, id: i64) -> R<Item> {
     let it: GraphicsCaptureItem = if kind == "window" {
         interop.CreateForWindow(HWND(id as *mut _))?
     } else {
-        let m = monitors();
-        let hm = *m.get(id.max(0) as usize).or(m.first()).ok_or_else(|| fail("nenhuma tela"))?;
-        interop.CreateForMonitor(hm)?
+        interop.CreateForMonitor(monitor_for(id)?)?
     };
     Ok(Item(it))
 }
+fn monitor_for(id: i64) -> R<HMONITOR> {
+    let m = monitors();
+    m.get(id.max(0) as usize).or(m.first()).copied().ok_or_else(|| fail("nenhuma tela"))
+}
 
 fn set_stats(s: String) { PIPE.lock().unwrap_or_else(|e| e.into_inner()).stats = s; }
+
+// ---------- S-3064: qual Windows é este (na hora) ----------
+/// Número da versão do Windows (19045 = Windows 10 22H2; 22000+ = Windows 11). Só para mostrar nas medidas.
+fn win_build() -> u32 {
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    let mut v = OSVERSIONINFOW { dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
+    unsafe { let _ = windows::Wdk::System::SystemServices::RtlGetVersion(&mut v); }
+    v.dwBuildNumber
+}
+/// O Windows deixa tirar a moldura amarela da captura? (Windows 11 e Windows 10 20348+; o Windows 10 comum, não)
+fn border_api() -> bool {
+    static B: OnceLock<bool> = OnceLock::new();
+    *B.get_or_init(|| ApiInformation::IsPropertyPresent(&HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"), &HSTRING::from("IsBorderRequired")).unwrap_or(false))
+}
+/// Pede ao Windows a captura sem moldura (1 vez por abertura do app). "ok" = liberado.
+fn borderless() -> String {
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| {
+        if !border_api() { return "sem-api".into(); }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let r = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless).and_then(|op| op.get());
+            let _ = tx.send(r.map(|s| s.0));
+            CoUninitialize();
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) { Ok(Ok(4)) => "ok".into(), Ok(Ok(n)) => format!("negado{n}"), Ok(Err(e)) => format!("erro {:#x}", e.code().0), Err(_) => "sem-resposta".into() }
+    }).clone()
+}
+
+// ---------- de onde vem a imagem ----------
+enum Grab { None, Frame, Resized(SizeInt32) }
+
+/// Windows Graphics Capture (tela ou janela; moldura amarela no Windows 10 comum).
+struct Wgc { pool: Direct3D11CaptureFramePool, session: GraphicsCaptureSession, ev: HANDLE, closed: Arc<AtomicBool>, _item: GraphicsCaptureItem, min: (i64, i64) }
+unsafe fn wgc_open(g: &Gpu, kind: &str, id: i64) -> R<(Wgc, SizeInt32)> {
+    let item = item_for(kind, id)?.0;
+    let size = item.Size()?;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&g.rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, POOL, size)?;
+    let ev = CreateEventW(None, false, false, None)?;
+    let evv = ev.0 as usize;
+    pool.FrameArrived(&windows::Foundation::TypedEventHandler::new(move |_, _| { ARR.fetch_add(1, SeqCst); unsafe { let _ = SetEvent(HANDLE(evv as *mut _)); } Ok(()) }))?;
+    let session: GraphicsCaptureSession = pool.CreateCaptureSession(&item)?;
+    let _ = session.SetIsCursorCaptureEnabled(true);
+    if border_api() { let _ = borderless(); let _ = session.SetIsBorderRequired(false); } // S-3064: sem moldura (com o pedido de acesso antes)
+    // S-3056: o Windows segura a captura num intervalo mínimo entre quadros (medido: 14 quadros/s com a tela a 51);
+    // pedimos 1 ms (Windows 11 24H2+; versões antigas ignoram) e o ritmo fica com o fps escolhido no laço.
+    let min0 = session.MinUpdateInterval().map(|t| t.Duration).unwrap_or(-1);
+    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 });
+    let min1 = session.MinUpdateInterval().map(|t| t.Duration).unwrap_or(-1);
+    let closed = Arc::new(AtomicBool::new(false));
+    let c2 = closed.clone();
+    let _ = item.Closed(&windows::Foundation::TypedEventHandler::new(move |_, _| { c2.store(true, SeqCst); Ok(()) })); // janela fechou
+    session.StartCapture()?;
+    Ok((Wgc { pool, session, ev, closed, _item: item, min: (min0, min1) }, size))
+}
+impl Wgc {
+    unsafe fn grab(&mut self, g: &Gpu, src: &ID3D11Texture2D, size: SizeInt32, wait: Duration) -> R<Grab> {
+        WaitForSingleObject(self.ev, wait.as_millis() as u32);
+        let tc = Instant::now();
+        let r = self.take(g, src, size);
+        T_COPY.fetch_add(tc.elapsed().as_micros() as u64, SeqCst);
+        r
+    }
+    unsafe fn take(&mut self, g: &Gpu, src: &ID3D11Texture2D, size: SizeInt32) -> R<Grab> {
+        // pega o quadro mais novo da captura (os mais velhos são descartados)
+        let mut latest = None;
+        while let Ok(f) = self.pool.TryGetNextFrame() { latest = Some(f); }
+        let Some(f) = latest else { return Ok(Grab::None) };
+        let cs = f.ContentSize()?;
+        if cs.Width != size.Width || cs.Height != size.Height { // janela mudou de tamanho: tudo novo no tamanho novo
+            let ns = SizeInt32 { Width: cs.Width.max(2), Height: cs.Height.max(2) };
+            self.pool.Recreate(&g.rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, POOL, ns)?;
+            return Ok(Grab::Resized(ns));
+        }
+        let st: ID3D11Texture2D = f.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
+        g.ctx.CopyResource(src, &st);
+        let _ = f.Close();
+        Ok(Grab::Frame)
+    }
+}
+impl Drop for Wgc {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+        unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.ev); }
+    }
+}
+
+/// S-3064: Duplicação da Área de Trabalho (só tela inteira; sem moldura em nenhum Windows). O cursor não vem na
+/// imagem: guardamos a tela limpa em `desk` e, a cada quadro ou movimento do mouse, copiamos para a entrada do conversor
+/// e desenhamos o cursor por cima.
+struct Dup { out: IDXGIOutput1, dup: Option<IDXGIOutputDuplication>, desk: ID3D11Texture2D, ox: i32, oy: i32, cur: (i32, i32, isize), hot: (isize, i32, i32), fresh_desk: bool }
+unsafe fn output_for(hm: HMONITOR) -> R<(IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPUT_DESC)> {
+    let f: IDXGIFactory1 = CreateDXGIFactory1()?;
+    let mut i = 0;
+    while let Ok(a) = f.EnumAdapters1(i) {
+        let mut j = 0;
+        while let Ok(o) = a.EnumOutputs(j) {
+            if let Ok(d) = o.GetDesc() { if d.Monitor == hm { return Ok((a, o.cast()?, d)); } }
+            j += 1;
+        }
+        i += 1;
+    }
+    Err(fail("a tela não aparece em nenhuma placa"))
+}
+unsafe fn dup_make(g: &Gpu, out: &IDXGIOutput1) -> R<IDXGIOutputDuplication> {
+    if let Ok(o5) = out.cast::<IDXGIOutput5>() { // pede a tela já em BGRA (Windows 10 1703+), igual à outra captura
+        if let Ok(d) = o5.DuplicateOutput1(&g.dev, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]) { return Ok(d); }
+    }
+    let d = out.DuplicateOutput(&g.dev)?;
+    if d.GetDesc().ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM { return Err(fail("formato da tela não é BGRA")); }
+    Ok(d)
+}
+/// Abre a duplicação da tela nº id. Devolve a placa (dispositivo na placa da tela) e o tamanho.
+unsafe fn dup_open(id: i64) -> R<(Gpu, Dup, SizeInt32)> {
+    let (ad, out, d) = output_for(monitor_for(id)?)?;
+    if d.Rotation != DXGI_MODE_ROTATION_IDENTITY && d.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED { return Err(fail("tela girada")); }
+    let g = gpu(Some(&ad))?;
+    let dup = dup_make(&g, &out)?;
+    let md = dup.GetDesc().ModeDesc;
+    let size = SizeInt32 { Width: md.Width as i32, Height: md.Height as i32 };
+    let desk = tex(&g, md.Width, md.Height, DXGI_FORMAT_B8G8R8A8_UNORM, 0)?;
+    let r = d.DesktopCoordinates;
+    Ok((g, Dup { out, dup: Some(dup), desk, ox: r.left, oy: r.top, cur: (i32::MIN, 0, 0), hot: (0, 0, 0), fresh_desk: false }, size))
+}
+impl Dup {
+    unsafe fn grab(&mut self, g: &Gpu, src: &ID3D11Texture2D, size: SizeInt32, wait: Duration) -> R<Grab> {
+        if self.dup.is_none() { // perdeu a tela (troca de resolução, tela de bloqueio ou do UAC): tenta reabrir
+            std::thread::sleep(wait.max(Duration::from_millis(20)));
+            let Ok(nd) = dup_make(g, &self.out) else { return Ok(Grab::None) };
+            let md = nd.GetDesc().ModeDesc;
+            if let Ok(od) = self.out.GetDesc() { self.ox = od.DesktopCoordinates.left; self.oy = od.DesktopCoordinates.top; }
+            self.dup = Some(nd);
+            self.cur = (i32::MIN, 0, 0);
+            if md.Width as i32 != size.Width || md.Height as i32 != size.Height {
+                self.desk = tex(g, md.Width, md.Height, DXGI_FORMAT_B8G8R8A8_UNORM, 0)?;
+                return Ok(Grab::Resized(SizeInt32 { Width: md.Width as i32, Height: md.Height as i32 }));
+            }
+        }
+        let Some(dup) = self.dup.as_ref() else { return Ok(Grab::None) };
+        let mut fi = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut res: Option<IDXGIResource> = None;
+        let mut changed = false;
+        let ar = dup.AcquireNextFrame(wait.as_millis() as u32, &mut fi, &mut res);
+        let tc = Instant::now();
+        let r = self.take(g, src, ar, &fi, res, &mut changed);
+        T_COPY.fetch_add(tc.elapsed().as_micros() as u64, SeqCst);
+        r
+    }
+    unsafe fn take(&mut self, g: &Gpu, src: &ID3D11Texture2D, ar: R<()>, fi: &DXGI_OUTDUPL_FRAME_INFO, res: Option<IDXGIResource>, changed: &mut bool) -> R<Grab> {
+        let Some(dup) = self.dup.as_ref() else { return Ok(Grab::None) };
+        match ar {
+            Ok(()) => {
+                if fi.LastPresentTime != 0 {
+                    if let Some(r) = res.as_ref() { let t: ID3D11Texture2D = r.cast()?; g.ctx.CopyResource(&self.desk, &t); *changed = true; self.fresh_desk = true; ARR.fetch_add(1, SeqCst); }
+                }
+                drop(res);
+                let _ = dup.ReleaseFrame();
+            }
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
+            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => { self.dup = None; return Ok(Grab::None); }
+            Err(e) => return Err(e),
+        }
+        if !self.fresh_desk { return Ok(Grab::None); } // ainda sem a 1ª imagem da tela
+        let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+        let vis = GetCursorInfo(&mut ci).is_ok() && ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
+        let cur = if vis { (ci.ptScreenPos.x, ci.ptScreenPos.y, ci.hCursor.0 as isize) } else { (i32::MAX, 0, 0) };
+        if !*changed && cur == self.cur { return Ok(Grab::None); } // nada mudou
+        self.cur = cur;
+        g.ctx.CopyResource(src, &self.desk);
+        if vis {
+            let h = ci.hCursor.0 as isize;
+            if self.hot.0 != h { // ponto quente do cursor (a ponta da seta), guardado por cursor
+                let mut ii = ICONINFO::default();
+                if GetIconInfo(HICON(ci.hCursor.0), &mut ii).is_ok() {
+                    self.hot = (h, ii.xHotspot as i32, ii.yHotspot as i32);
+                    if !ii.hbmMask.is_invalid() { let _ = DeleteObject(HGDIOBJ(ii.hbmMask.0)); }
+                    if !ii.hbmColor.is_invalid() { let _ = DeleteObject(HGDIOBJ(ii.hbmColor.0)); }
+                }
+            }
+            if let Ok(surf) = src.cast::<IDXGISurface1>() {
+                if let Ok(hdc) = surf.GetDC(false) {
+                    let _ = DrawIconEx(hdc, cur.0 - self.ox - self.hot.1, cur.1 - self.oy - self.hot.2, HICON(ci.hCursor.0), 0, 0, 0, None, DI_NORMAL);
+                    let _ = surf.ReleaseDC(None);
+                }
+            }
+        }
+        Ok(Grab::Frame)
+    }
+}
+
+enum Src { Wgc(Wgc), Dup(Dup) }
 
 fn run(gen: u32, kind: String, id: i64, ready: std::sync::mpsc::Sender<std::result::Result<String, String>>) {
     unsafe {
@@ -409,78 +625,73 @@ fn run(gen: u32, kind: String, id: i64, ready: std::sync::mpsc::Sender<std::resu
 }
 
 unsafe fn run_inner(gen: u32, kind: &str, id: i64, ready: &std::sync::mpsc::Sender<std::result::Result<String, String>>) -> R<()> {
-    let g = gpu()?;
-    let item = item_for(kind, id)?.0;
-    let mut size = item.Size()?;
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&g.rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, POOL, size)?;
-    let ev = CreateEventW(None, false, false, None)?;
-    let evv = ev.0 as usize;
-    pool.FrameArrived(&windows::Foundation::TypedEventHandler::new(move |_, _| { ARR.fetch_add(1, SeqCst); unsafe { let _ = SetEvent(HANDLE(evv as *mut _)); } Ok(()) }))?;
-    let session: GraphicsCaptureSession = pool.CreateCaptureSession(&item)?;
-    let _ = session.SetIsCursorCaptureEnabled(true);
-    let _ = session.SetIsBorderRequired(false); // Windows 11: sem a moldura amarela
-    // S-3056: o Windows segura a captura num intervalo mínimo entre quadros (medido: 14 quadros/s com a tela a 51);
-    // pedimos 1 ms (Windows 11 24H2+; versões antigas ignoram) e o ritmo fica com o fps escolhido no laço abaixo.
-    let min0 = session.MinUpdateInterval().map(|t| t.Duration).unwrap_or(-1);
-    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 });
-    let min1 = session.MinUpdateInterval().map(|t| t.Duration).unwrap_or(-1);
-    let closed = Arc::new(AtomicBool::new(false));
-    let c2 = closed.clone();
-    let _ = item.Closed(&windows::Foundation::TypedEventHandler::new(move |_, _| { c2.store(true, SeqCst); Ok(()) })); // janela fechou
+    // S-3064: tela inteira num Windows sem "captura sem moldura" = duplicação (sem moldura); o resto = a captura de sempre
+    let force = std::env::var("BAGRE_NATCAP").unwrap_or_default();
+    let want_dup = kind != "window" && (force == "dxgi" || (force != "wgc" && !border_api()));
+    let mut why = String::new();
+    let mut opened = None;
+    if want_dup {
+        match dup_open(id) { Ok(x) => opened = Some(x), Err(e) => why = e.message().to_string() } // falhou: captura de sempre
+    }
+    let (g, mut srcx, mut size) = match opened {
+        Some((g, d, s)) => (g, Src::Dup(d), s),
+        None => { let g = gpu(None)?; let (w, s) = wgc_open(&g, kind, id)?; (g, Src::Wgc(w), s) }
+    };
+    let gdi = matches!(srcx, Src::Dup(_));
+    let modo = if gdi { "dxgi" } else { "wgc" };
+    let borda = if gdi { "sem-moldura".to_string() } else if border_api() { borderless() } else { "com-moldura".to_string() };
+    let mut min = if let Src::Wgc(w) = &srcx { w.min } else { (-1, -1) };
+    let mut extra = format!("\"src\":\"{modo}\",\"build\":{},\"borda\":{},\"why\":{}", win_build(), serde_json::to_string(&borda).unwrap_or_default(), serde_json::to_string(&why).unwrap_or_default());
     // 1º par conversor+codificador antes de responder: se a placa não codifica, a página fica sabendo já
     let (mut fps, mut maxh) = (WANT_FPS.load(SeqCst).clamp(5, 60), WANT_H.load(SeqCst));
     let (mut ow, mut oh) = out_size(size.Width as u32, size.Height as u32, maxh);
-    let mut cv = conv(&g, size.Width as u32, size.Height as u32, ow, oh, fps)?;
+    let mut cv = conv(&g, size.Width as u32, size.Height as u32, ow, oh, fps, gdi)?;
     let mut enc = enc_open(&g, ow, oh, fps, WANT_BPS.load(SeqCst))?;
-    session.StartCapture()?;
     PULLED.store(now_ms(), SeqCst);
     LIVE.store(now_ms(), SeqCst);
-    let _ = ready.send(Ok(format!("{{\"enc\":{},\"w\":{ow},\"h\":{oh},\"sw\":{},\"sh\":{}}}", serde_json::to_string(&enc.name).unwrap_or_default(), size.Width, size.Height)));
+    let _ = ready.send(Ok(format!("{{\"enc\":{},\"w\":{ow},\"h\":{oh},\"sw\":{},\"sh\":{},{extra}}}", serde_json::to_string(&enc.name).unwrap_or_default(), size.Width, size.Height)));
     let t0 = Instant::now();
     let (mut have, mut last_enc, mut frames, mut sent, mut drops, mut stat_at, mut stat_f) = (false, Instant::now() - Duration::from_secs(1), 0u64, 0u64, 0u64, Instant::now(), 0u64);
     let mut was_active = false;
-    while GEN.load(SeqCst) == gen && !closed.load(SeqCst) {
+    while GEN.load(SeqCst) == gen && !matches!(&srcx, Src::Wgc(w) if w.closed.load(SeqCst)) {
         let interval = Duration::from_micros(1_000_000 / fps as u64);
         let wait = interval.saturating_sub(last_enc.elapsed()).max(Duration::from_millis(1)).min(Duration::from_millis(50));
-        WaitForSingleObject(ev, wait.as_millis() as u32);
+        // pega a imagem nova (espera no máximo `wait`)
+        let got = match &mut srcx {
+            Src::Wgc(w) => w.grab(&g, &cv.src, size, wait)?,
+            Src::Dup(d) => match d.grab(&g, &cv.src, size, wait) {
+                Ok(x) if d.fresh_desk || t0.elapsed() < Duration::from_secs(4) => x,
+                r => {
+                    // S-3064: a duplicação falhou no meio ou não deu imagem em 4 s: segue pela captura de sempre (com moldura
+                    // no Windows 10), sem derrubar quem assiste
+                    why = match r { Err(e) => format!("duplicação parou: {}", e.message()), Ok(_) => "duplicação sem imagem em 4 s".into() };
+                    let (w, ns) = wgc_open(&g, kind, id)?;
+                    min = w.min;
+                    srcx = Src::Wgc(w);
+                    let borda = if border_api() { borderless() } else { "com-moldura".to_string() };
+                    extra = format!("\"src\":\"wgc\",\"build\":{},\"borda\":{},\"why\":{}", win_build(), serde_json::to_string(&borda).unwrap_or_default(), serde_json::to_string(&why).unwrap_or_default());
+                    if ns.Width != size.Width || ns.Height != size.Height { Grab::Resized(ns) } else { Grab::None }
+                }
+            },
+        };
         let idle = now_ms().saturating_sub(PULLED.load(SeqCst));
         if idle > IDLE_END { break; }
-        // o que a página pediu mudou: tamanho/fps = conversor+codificador novos; taxa = só ajusta
+        // o que a página pediu mudou (tamanho/fps) ou a fonte mudou de tamanho: conversor+codificador novos; taxa = só ajusta
         let (wf, wh) = (WANT_FPS.load(SeqCst).clamp(5, 60), WANT_H.load(SeqCst));
-        if wf != fps || wh != maxh {
+        let resized = if let Grab::Resized(ns) = got { size = ns; true } else { false };
+        if resized || wf != fps || wh != maxh {
             fps = wf; maxh = wh;
             let (nw, nh) = out_size(size.Width as u32, size.Height as u32, maxh);
             drop(enc);
             ow = nw; oh = nh;
-            cv = conv(&g, size.Width as u32, size.Height as u32, ow, oh, fps)?;
+            cv = conv(&g, size.Width as u32, size.Height as u32, ow, oh, fps, gdi)?;
             enc = enc_open(&g, ow, oh, fps, WANT_BPS.load(SeqCst))?;
             have = false; KEY.store(true, SeqCst);
+            if let Src::Dup(d) = &mut srcx { d.cur = (i32::MIN, 0, 0); } // redesenha na entrada nova
+            continue;
         }
         enc.rate(WANT_BPS.load(SeqCst));
-        // pega o quadro mais novo da captura (os mais velhos são descartados)
-        let tc = Instant::now();
-        let mut latest = None;
-        while let Ok(f) = pool.TryGetNextFrame() { latest = Some(f); }
-        if let Some(f) = latest {
-            let cs = f.ContentSize()?;
-            if cs.Width != size.Width || cs.Height != size.Height { // janela mudou de tamanho: tudo novo no tamanho novo
-                size = SizeInt32 { Width: cs.Width.max(2), Height: cs.Height.max(2) };
-                pool.Recreate(&g.rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, POOL, size)?;
-                drop(enc);
-                let (nw, nh) = out_size(size.Width as u32, size.Height as u32, maxh);
-                ow = nw; oh = nh;
-                cv = conv(&g, size.Width as u32, size.Height as u32, ow, oh, fps)?;
-                enc = enc_open(&g, ow, oh, fps, WANT_BPS.load(SeqCst))?;
-                have = false; KEY.store(true, SeqCst);
-                continue;
-            }
-            let st: ID3D11Texture2D = f.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
-            g.ctx.CopyResource(&cv.src, &st);
-            have = true;
-            frames += 1;
-            let _ = f.Close();
-        }
-        T_COPY.fetch_add(tc.elapsed().as_micros() as u64, SeqCst);
+        if let Grab::Frame = got { have = true; frames += 1; }
         let snap = SNAP.load(SeqCst);
         let active = now_ms().saturating_sub(LIVE.load(SeqCst)) < IDLE_ENC || snap;
         if active && !was_active { KEY.store(true, SeqCst); }
@@ -504,15 +715,13 @@ unsafe fn run_inner(gen: u32, kind: &str, id: i64, ready: &std::sync::mpsc::Send
             let fpsc = (frames - stat_f) as f64 / el;
             let arr = ARR.swap(0, SeqCst) as f64 / el;
             let (tcp, ten) = (T_COPY.swap(0, SeqCst) as f64 / 10_000.0 / el, T_ENC.swap(0, SeqCst) as f64 / 10_000.0 / el); // % do tempo da thread
-            set_stats(format!("{{\"enc\":{},\"w\":{ow},\"h\":{oh},\"sw\":{},\"sh\":{},\"fps\":{fps},\"capFps\":{:.1},\"winFps\":{arr:.1},\"copyPct\":{tcp:.1},\"encPct\":{ten:.1},\"bps\":{},\"drops\":{drops},\"minUpd\":[{min0},{min1}]}}", serde_json::to_string(&enc.name).unwrap_or_default(), size.Width, size.Height, fpsc, enc.bps));
+            set_stats(format!("{{\"enc\":{},\"w\":{ow},\"h\":{oh},\"sw\":{},\"sh\":{},\"fps\":{fps},\"capFps\":{:.1},\"winFps\":{arr:.1},\"copyPct\":{tcp:.1},\"encPct\":{ten:.1},\"bps\":{},\"drops\":{drops},\"minUpd\":[{},{}],{extra}}}", serde_json::to_string(&enc.name).unwrap_or_default(), size.Width, size.Height, fpsc, enc.bps, min.0, min.1));
             stat_at = Instant::now(); stat_f = frames;
         }
     }
-    let _ = session.Close();
-    let _ = pool.Close();
+    drop(srcx);
     drop(enc);
     drop(cv);
-    let _ = windows::Win32::Foundation::CloseHandle(ev);
     Ok(())
 }
 

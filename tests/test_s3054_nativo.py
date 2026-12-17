@@ -4,6 +4,8 @@ O app compartilha a TELA pela captura do Windows + H.264 na placa (natcap.rs) e 
 2) 3 pessoas assistindo: as 3 recebem pela transmissão única, 1 codificação só;
 3) JANELA (captura de uma janela aberta) chega a quem assiste;
 4) reserva: fonte que a captura nativa não abre -> o app volta sozinho ao caminho da 2.0 e a tela chega do mesmo jeito.
+S-3064 (2.1.2): a moldura amarela do Windows não aparece na tela enquanto compartilha (bordas da tela comparadas antes x
+durante). BAGRE_NATCAP=dxgi força o caminho do Windows 10 (duplicação da tela) e confere que foi ele que rodou.
 Uso: python tests/test_s3054_nativo.py <bagrenation.exe> [pasta_prints]"""
 import json
 import os
@@ -41,6 +43,19 @@ def motion_window(p):
                              "--window-position=0,0", "--window-size=1280,760", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "--disable-features=CalculateNativeWinOcclusion", "--mute-audio"])
 
 
+def on_top(title, secs=15):
+    """S-3064: a janela animada fica por cima de tudo (outra janela na frente = tela parada = captura sem quadros)."""
+    import ctypes
+    u = ctypes.windll.user32
+    for _ in range(secs * 2):
+        h = u.FindWindowW(None, title)
+        if h:
+            u.SetWindowPos(h, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)  # HWND_TOPMOST, SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE
+            return True
+        time.sleep(0.5)
+    return False
+
+
 def site(browser, url, name):
     pg = S.site_page(browser, url, name)
     pg.on("console", lambda m: print(f"   [{name}] {m.text[:300]}", flush=True) if "BAGRENATION" in m.text else None)
@@ -68,6 +83,17 @@ def receiving(pg, need_tx=True, timeout=40):
         time.sleep(0.5)
     diag = APP[0].evaluate("async () => ({ nat: await window.BAGRENATION.nat(), tx: window.BAGRENATION.tx() })") if APP else None
     raise AssertionError(f"quem assiste não recebeu a tela: {pg.evaluate(GOT)} | app: {json.dumps(diag)[:1500]}")
+
+
+def edge_yellow():
+    """Fração de pixels amarelos nas bordas (3 px) de todas as telas: a moldura da captura do Windows é amarela."""
+    from PIL import ImageGrab
+    im = ImageGrab.grab(all_screens=True).convert("RGB")
+    w, h = im.size
+    px = im.load()
+    pts = [(x, y) for x in range(0, w, 4) for y in (0, 1, 2, h - 3, h - 2, h - 1)] + [(x, y) for y in range(0, h, 4) for x in (0, 1, 2, w - 3, w - 2, w - 1)]
+    yl = sum(1 for (x, y) in pts if px[x, y][0] > 200 and px[x, y][1] > 140 and px[x, y][2] < 90)
+    return yl / len(pts)
 
 
 def nat(a):
@@ -105,6 +131,7 @@ def main():
                                                                                           "--autoplay-policy=no-user-gesture-required"])
             mot = motion_window(p)
             time.sleep(2)
+            on_top("BAGRENATION teste movimento")
             srv = f"teste-nat-{secrets.token_hex(3)}"
             a.evaluate(f"location.search = '?servidor={srv}'")
             A.wait(a, "document.readyState === 'complete' && location.search.includes('servidor')", 20000)
@@ -119,9 +146,20 @@ def main():
             expect(a.locator("#vconn")).to_be_visible()
             join_voice(b)
             # 1) tela inteira, 1 pessoa
+            y0 = edge_yellow()
             share(a, {"kind": "monitor", "id": 0})
             r = receiving(b)
             st = nat(a)
+            y1 = edge_yellow()
+            want = os.environ.get("BAGRE_NATCAP", "")
+            if want == "dxgi" and st["info"].get("src") == "wgc":
+                # o Windows deste PC pode negar a duplicação (Acesso negado): o app tem de voltar sozinho à captura de sempre
+                assert st["info"].get("why"), f"pedi a duplicação, rodou a outra sem dizer por quê: {st['info']}"
+                print(f"ok: duplicação negada neste PC ({st['info']['why']}) e o app voltou sozinho à captura de sempre", flush=True)
+            elif want:
+                assert st["info"].get("src") == want, f"pedi a captura {want} e rodou {st['info'].get('src')}: {st['info']}"
+            assert y1 - y0 < 0.25, f"moldura amarela na tela durante a captura (bordas amarelas {y0:.2f} -> {y1:.2f}; {st['info']})"
+            print(f"ok: sem moldura amarela (bordas amarelas {y0:.2f} -> {y1:.2f}); captura '{st['info'].get('src')}', Windows {st['info'].get('build')}, moldura: {st['info'].get('borda')}", flush=True)
             assert st["on"] and st["info"] and st["info"].get("enc"), f"a captura nativa não ligou: {st}"
             assert st["cfg"] and str(st["cfg"].get("c", "")).startswith("avc1"), f"sem config H.264 da placa: {st}"
             print(f"ok: tela inteira nativa, 1 pessoa: codificador '{st['info']['enc']}' {st['info']['w']}x{st['info']['h']} ({st['cfg']['c']}); site recebe {r['vw']}x{r['vh']}, {r['frames']} quadros pela transmissão única", flush=True)
@@ -160,6 +198,11 @@ def main():
             r = receiving(b)
             st = nat(a)
             assert st["on"], f"captura de janela não ligou: {st}"
+            assert st["info"].get("src") == "wgc", f"janela tem de ir pela captura do Windows: {st['info']}"
+            y2 = edge_yellow()
+            if st["info"].get("borda") == "ok":
+                assert y2 - y0 < 0.25, f"moldura amarela na janela com 'sem moldura' liberado ({y0:.2f} -> {y2:.2f})"
+            print(f"   janela: moldura '{st['info'].get('borda')}', bordas amarelas {y0:.2f} -> {y2:.2f}", flush=True)
             print(f"ok: janela «{win['name'][:40]}» capturada nativa ({st['info']['sw']}x{st['info']['sh']}); site recebe {r['vw']}x{r['vh']}", flush=True)
             if SHOTS:
                 b.screenshot(path=str(SHOTS / "s3056_nativo_janela_site.png"))
