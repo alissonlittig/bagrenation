@@ -571,7 +571,8 @@ impl Dup {
         let Some(dup) = self.dup.as_ref() else { return Ok(Grab::None) };
         match ar {
             Ok(()) => {
-                if fi.LastPresentTime != 0 {
+                // imagem nova da tela; a 1ª vez copia sempre (a superfície entregue é a tela inteira, mesmo quando só o mouse mexeu)
+                if fi.LastPresentTime != 0 || !self.fresh_desk {
                     if let Some(r) = res.as_ref() { let t: ID3D11Texture2D = r.cast()?; g.ctx.CopyResource(&self.desk, &t); *changed = true; self.fresh_desk = true; ARR.fetch_add(1, SeqCst); }
                 }
                 drop(res);
