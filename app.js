@@ -172,7 +172,7 @@
     if (!peerLib) {
       peerLib = new Promise((resolve) => {
         const s = document.createElement('script');
-        s.src = 'signal.js?v=2947';
+        s.src = 'signal.js?v=3062';
         s.onload = () => { Peer.setup(() => `${CHAT.replace('https:', 'wss:')}/rtc${sq() ? `?${sq()}` : ''}`); resolve(true); }; // S-0065: com a sessão
         s.onerror = () => { peerLib = null; s.remove(); resolve(false); }; // falhou: a próxima tentativa baixa de novo
         document.head.append(s);
@@ -774,7 +774,7 @@
     // a rede desta pessoa não acompanha nem com a taxa menor: ela volta ao método antigo, em que o navegador ajusta
     // imagem e taxa só para ela (as outras seguem na transmissão única, com a taxa cheia de volta)
     if (o.slow.length >= 4) { e.txBad = 'slow'; callPeer(e); return; }
-    tx.k = Math.max(0.5, tx.k * 0.8); tx.kAt = now;
+    tx.k = Math.min(tx.k, Math.max(0.5, tx.k * 0.8)); tx.kAt = now; // S-3062: nunca sobe a taxa que o controle pelo ping já baixou
   }
   setInterval(() => {
     if (!tx.on) return;
@@ -788,6 +788,39 @@
     tx.statAt = now; tx.statF = tx.frames; tx.statB = tx.bytes;
     if (tx.k < 1 && Date.now() - tx.kAt > 10000) { tx.k = Math.min(1, tx.k * 1.15); tx.kAt = Date.now(); } // rede folgou: a taxa volta aos poucos
   }, 250);
+  // S-3062 (2.1.1): a transmissão única vai por canal de dados (SCTP), que não tem o controle por atraso da faixa de
+  // vídeo do WebRTC: ele manda até perder pacote e, antes disso, enche a fila do modem. A voz (outra conexão, mesmo
+  // cabo) passava a esperar nessa fila: ping de 1000 ms e a pessoa "caindo". A fila local (bufferedAmount) só cresce
+  // depois que o modem já segura ~1 s. Agora, a cada 2 s, mede o ping de cada pessoa que assiste (par de candidatos
+  // da própria transmissão e da voz) e, se ele subir 100 ms (ou 50%) acima do menor ping visto, corta a taxa em 30%
+  // (até 15%); a taxa só volta aos poucos (+15% a cada 10 s) com o ping de volta ao normal.
+  const TXG_FLOOR = 0.15;
+  async function txGuard() {
+    if (!tx.on) return;
+    const now = Date.now();
+    let hot = false;
+    for (const e of txOuts()) {
+      let rtt = null;
+      try {
+        (await e.out.peerConnection.getStats()).forEach((r) => {
+          if (r.type === 'candidate-pair' && r.nominated && r.currentRoundTripTime !== undefined) rtt = Math.max(rtt || 0, r.currentRoundTripTime * 1000);
+          if (r.type === 'remote-inbound-rtp' && r.roundTripTime !== undefined) rtt = Math.max(rtt || 0, r.roundTripTime * 1000);
+        });
+      } catch { continue; }
+      if (e.ping !== null && e.ping !== undefined && e.vpc && e.vpc.connectionState === 'connected') rtt = Math.max(rtt || 0, e.ping);
+      if (rtt === null || !e.out) continue;
+      const o = e.out;
+      if (!o.rttBase || rtt < o.rttBase) o.rttBase = rtt;
+      else o.rttBase += (rtt - o.rttBase) * 0.005; // a base sobe devagar (rota mudou), nunca de uma vez
+      o.rtt = rtt;
+      if (rtt > o.rttBase + Math.max(100, o.rttBase * 0.5)) hot = true;
+    }
+    tx.hot = hot;
+    if (!hot) return;
+    tx.drops++;
+    tx.k = Math.max(TXG_FLOOR, tx.k * 0.7); tx.kAt = now;
+  }
+  setInterval(() => { if (tx.on && txOuts().length) txGuard().catch(() => {}); }, 2000);
   function txFlush(l) {
     if (!l.peerConnection.remoteDescription) return;
     for (const c of l.queue.splice(0)) l.peerConnection.addIceCandidate(c).catch(() => {});
@@ -2157,8 +2190,10 @@
         id: e.id, name: e.name, av: e.av, e, invoice: e.invoice, vch: e.vch, sharing: e.sharing, stopped: e.stopped, cam: e.camOn, camPaused: e.camPaused, talking: e.invoice && e.talking,
         muted: e.invoice && e.vmuted, deaf: e.invoice && e.vdeaf, off: linked && !on,
         sub: !e.invoice ? 'online' : !linked ? (e.vdeaf ? 'som desligado' : e.vmuted ? 'microfone mudo' : 'na voz')
-          : !on ? 'conectando a voz…' : e.ping === null ? 'na voz' : `ping ${e.ping} ms · atraso ${e.lat} ms`,
-        tip: linked && on ? e.vinfo : '',
+          : !on ? 'conectando a voz…' : e.ping === null ? 'na voz' : `ping ${e.ping} ms · atraso ${e.lat} ms${e.route ? ` · ${e.route}` : ''}`,
+        // S-3062 (2.1.1): cor da conexão de voz com esta pessoa (verde até 150 ms, amarelo até 300, vermelho acima)
+        net: linked && on && e.ping !== null ? (e.ping > 300 ? 'bad' : e.ping > 150 ? 'mid' : 'ok') : '',
+        tip: linked && on ? `${e.vinfo}${e.route ? `\nRota: ${e.route === 'relay' ? 'pelo relay (servidor TURN)' : 'direta (P2P)'}` : ''}` : '',
       });
     }
     for (const [ch, s] of dj.st) { // o Bagre DJ aparece no canal enquanto tem música, como um bot do Discord
@@ -2209,6 +2244,7 @@
         li.querySelector('.sub').textContent = pf && pf.m ? 'silenciado para você' : pf && pf.v !== 1 ? `${p.sub} · ${Math.round(pf.v * 100)}%` : p.sub;
         li.title = p.e ? `${p.tip ? `${p.tip}\n` : ''}Botão direito: volume de ${p.name}` : '';
         li.classList.toggle('is-hushed', !!(pf && pf.m));
+        if (p.net) li.dataset.net = p.net; else delete li.dataset.net;
         const wb = li.querySelector('.wbtn');
         if (wb) {
           wb.hidden = !(p.sharing && mine);
@@ -3447,7 +3483,7 @@
   function voicePc(e) {
     voiceClose(e);
     e.vAt = Date.now();
-    const pc = e.vpc = new RTCPeerConnection(Peer.pcConfig());
+    const pc = e.vpc = new RTCPeerConnection(Peer.pcConfig(!!e.vrelay));
     pc.addEventListener('icecandidate', (ev) => { if (ev.candidate && e.vpc === pc) send(e, { t: 'vi', c: ev.candidate.toJSON() }); });
     pc.addEventListener('track', (ev) => {
       if (e.vpc !== pc) return;
@@ -3465,6 +3501,7 @@
       if (pc.connectionState === 'connected') { e.vfails = 0; voiceTune(pc); }
       if (pc.connectionState === 'failed') {
         voiceClose(e);
+        if (e.vrelay) { e.vrelay = 0; e.vrelayNo = Date.now(); } // o relay não fechou: volta ao direto e não tenta de novo tão cedo
         e.vAt = Date.now() - 12000; // nova tentativa em ~3 s (manutenção periódica)
         if (++e.vfails === 2) toast(`A voz com ${e.name} não conectou. Redes muito restritas (CGNAT, rede corporativa) bloqueiam a conexão direta.`, 8000);
       }
@@ -3765,14 +3802,38 @@
       sendCodec: codec(out && out.codecId), recvCodec: codec(inb && inb.codecId),
       route: pair && st.get(pair.localCandidateId) ? `${st.get(pair.localCandidateId).candidateType}/${(st.get(pair.remoteCandidateId) || {}).candidateType}` : '',
     };
+    // S-3062 (2.1.1): a voz chegando conta como sinal de vida (o canal de controle pode atrasar sem a pessoa ter saído)
+    if (cur.recv > prev.recv) e.vlive = Date.now();
+    e.route = /relay/.test(info.route) ? 'relay' : info.route ? 'direto' : '';
     if (info.rttMs !== null) {
       e.ping = Math.round(info.rttMs);
       e.lat = Math.round(info.latencyMs);
+      voiceRoute(e);
       e.vinfo = `Atraso estimado de boca a ouvido: ${e.lat} ms = metade do ping (${e.ping} ms) + buffer ${Math.round(buffer)} ms + saída de som ${Math.round(playout)} ms + 10 ms de quadro`
         + (info.jitterMs !== null ? ` · jitter ${info.jitterMs.toFixed(1).replace('.', ',')} ms` : '')
         + ` · perda ${info.lossPct.toFixed(1).replace('.', ',')}%`;
     }
     return info;
+  }
+  // S-3062 (2.1.1): rota da voz. O Discord passa a voz por servidor; aqui ela vai direto, e a rota direta entre duas
+  // casas pode ser ruim. Com TURN disponível e ping acima de 300 ms por ~10 s, quem oferece a voz refaz a conexão só
+  // pelo relay; se em 20 s o relay não baixou o ping em 20%, volta ao direto e só tenta de novo depois de 5 min.
+  const RELAY_PING = 300;
+  function voiceRoute(e) {
+    if (myId < e.id || !Peer.hasTurn || !Peer.hasTurn()) return; // só quem oferece a voz decide (a outra ponta aceita)
+    const now = Date.now();
+    if (e.vrelay) {
+      if (now - e.vrelay < 20000) return;
+      if (e.route !== 'relay') { e.vrelay = 0; e.vrelayNo = now; e.vbad = 0; return; } // o relay não pegou (sem TURN de verdade): fica no direto
+      if (e.ping > e.vrelayFrom * 0.8) { e.vrelay = 0; e.vrelayNo = now; e.vbad = 0; voiceStart(e); }
+      return;
+    }
+    e.vbad = e.route === 'direto' && e.ping > RELAY_PING ? (e.vbad || 0) + 1 : 0;
+    if (e.vbad >= 5 && now - (e.vrelayNo || 0) > 300000) {
+      e.vrelay = now; e.vrelayFrom = e.ping; e.vbad = 0;
+      note(`Voz com ${e.name}: ping ${e.ping} ms na rota direta; tentando pelo relay`);
+      voiceStart(e);
+    }
   }
   // Para conferir no console (e no teste automático): números e codec reais de cada conexão de voz.
   window.BAGRENATION = {
@@ -3799,8 +3860,8 @@
       return { name: e.name, out: !!e.out, call: !!e.call, sent: e.out && e.out.tx ? e.out.bytes : await sum(e.out, 'outbound-rtp'), got: e.call && e.call.tx ? e.call.bytes : await sum(e.call, 'inbound-rtp') };
     })),
     // S-3007: transmissão única (codificador único + canal de dados): estado para o teste e para conferir no console
-    tx: () => ({ send: TXS, recv: TXR, on: tx.on, codec: tx.codec, hw: tx.hw, soft: tx.soft, w: tx.w, h: tx.h, fpsCfg: tx.fps, fps: Math.round(tx.fpsNow * 10) / 10, mbps: Math.round(tx.mbps * 100) / 100, bitrate: tx.bitrate, k: tx.k, frames: tx.frames, drops: tx.drops, fail: tx.fail,
-      out: [...peers.values()].filter((e) => e.out).map((e) => ({ name: e.name, tx: !!e.out.tx, open: !!(e.out.dc && e.out.dc.readyState === 'open'), frames: e.out.frames || 0, bytes: e.out.bytes || 0, buf: e.out.dc ? e.out.dc.bufferedAmount : 0, skip: !!e.out.skip, bad: e.txBad || '', hw: !!e.hwPref })),
+    tx: () => ({ send: TXS, recv: TXR, on: tx.on, codec: tx.codec, hw: tx.hw, soft: tx.soft, w: tx.w, h: tx.h, fpsCfg: tx.fps, fps: Math.round(tx.fpsNow * 10) / 10, mbps: Math.round(tx.mbps * 100) / 100, bitrate: tx.bitrate, k: tx.k, hot: !!tx.hot, frames: tx.frames, drops: tx.drops, fail: tx.fail,
+      out: [...peers.values()].filter((e) => e.out).map((e) => ({ name: e.name, tx: !!e.out.tx, open: !!(e.out.dc && e.out.dc.readyState === 'open'), frames: e.out.frames || 0, bytes: e.out.bytes || 0, buf: e.out.dc ? e.out.dc.bufferedAmount : 0, skip: !!e.out.skip, bad: e.txBad || '', hw: !!e.hwPref, rtt: e.out.rtt ? Math.round(e.out.rtt) : null, rttBase: e.out.rttBase ? Math.round(e.out.rttBase) : null })),
       in: [...peers.values()].filter((e) => e.call).map((e) => ({ name: e.name, tx: !!e.call.tx, codec: e.call.codec || '', frames: e.call.frames || 0, bytes: e.call.bytes || 0, w: e.call.w || 0, h: e.call.h || 0, vw: e.tile ? e.tile.video.videoWidth : 0, vh: e.tile ? e.tile.video.videoHeight : 0, audio: !!(e.tile && e.tile.video.srcObject && e.tile.video.srcObject.getAudioTracks().length) })) }),
     // S-3054: captura nativa (fonte fixa para teste/medida: BAGRENATION.natSource = { kind: 'monitor', id: 0 })
     nat: async () => ({ ok: NATS, on: nat.on, fail: nat.fail, err: nat.lastErr, info: nat.info, cfg: nat.cfg, pulls: nat.pulls, bytes: nat.bytes, frames: nat.frames, decoded: nat.decoded, full: nat.full, live: natLive(), rust: nat.on ? await natInv('nat_stats').then((t) => { try { return JSON.parse(t); } catch { return t; } }).catch(() => null) : null }),
@@ -4748,7 +4809,9 @@
     const now = Date.now();
     for (const e of [...peers.values()]) {
       if (!e.ready) { if (now - e.born > 15000) dropPeer(e.id, true); continue; }
-      if (now - e.seen > 20000) { dropPeer(e.id); continue; } // aba fechada sem avisar
+      // aba fechada sem avisar. S-3062 (2.1.1): com a voz dela ainda chegando, espera até 60 s (o canal de controle pode
+      // atrasar numa rede cheia; antes a pessoa "caía da call e voltava" mesmo falando)
+      if (now - e.seen > 20000 && !(now - e.seen < 60000 && now - (e.vlive || 0) < 6000)) { dropPeer(e.id); continue; }
       send(e, { t: 'ping' });
       // diz que transmite mas a imagem não chegou (ou caiu): pede de novo
       if (withMe(e) && e.sharing && !e.stopped && !e.call && now - e.wanted > 8000) { e.wanted = now; send(e, { t: 'want' }); }

@@ -11,7 +11,9 @@
   const STUN = [{ urls: 'stun:stun.cloudflare.com:3478' }];
   const relay = new URLSearchParams(location.search).get('ice') === 'relay'; // só para teste: força passar pelo TURN
   const lib = { url: '', ice: STUN };
-  const pcConfig = () => ({ iceServers: lib.ice, ...(relay ? { iceTransportPolicy: 'relay' } : {}) });
+  // S-3062 (2.1.1): force = esta conexão passa só pelo TURN (a voz troca para o relay quando a rota direta fica ruim)
+  const pcConfig = (force) => ({ iceServers: lib.ice, ...(relay || (force && hasTurn()) ? { iceTransportPolicy: 'relay' } : {}) });
+  const hasTurn = () => lib.ice.some((s) => /turns?:/.test(JSON.stringify(s.urls || '')));
   const rid = () => [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, '0')).join('');
 
   class Emitter {
@@ -228,6 +230,7 @@
 
   Peer.setup = (url) => { lib.url = url; };
   Peer.pcConfig = pcConfig;
+  Peer.hasTurn = hasTurn;
   Peer.MediaConnection = MediaConnection; Peer.DataConnection = DataConnection; // S-2947: os testes ajustam o prazo e simulam falhas
   window.Peer = Peer;
 })();
