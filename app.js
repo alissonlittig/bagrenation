@@ -1167,7 +1167,8 @@
           if (nat.on && nat.gen === gen) { // a captura acabou (janela fechada, placa caiu): para de compartilhar
             console.warn('BAGRENATION: captura nativa acabou', err);
             nat.lastErr = String(err);
-            if (local) { stopShare(); toast('A transmissão da tela parou (a janela fechou ou a placa de vídeo falhou).', 6000); }
+            // S-3121: o app diz o motivo ("fim: a janela fechou"); o Parar de sempre avisa quem assiste e solta o codificador
+            if (local) { stopShare(); toast(/janela fechou/.test(nat.lastErr) ? 'A janela que você compartilhava fechou: a transmissão parou.' : 'A transmissão da tela parou (a janela fechou ou a placa de vídeo falhou).', 6000); }
           }
           return;
         }
@@ -1405,13 +1406,17 @@
     if (!natSurf) await encProbe(video);
     if (!inVoice) { stream.getTracks().forEach((t) => t.stop()); if (pcAudio && pcAudio.track === audio) stopPcAudio(); if (natSurf) natStop(); return; } // B4
     video.contentHint = $('hint').value;
-    video.addEventListener('ended', () => { if (local && local.stream === stream) stopShare(); });
+    const ended = () => { if (local && local.stream === stream) { stopShare(); toast('A janela ou tela que você compartilhava fechou: a transmissão parou.', 6000); } };
+    video.addEventListener('ended', ended);
     if (audio) { audio.contentHint = 'music'; audio.enabled = !audioMuted; }
 
     const swapping = !!local;
     if (swapping) { local.stream.getTracks().forEach((t) => t.stop()); if (pcAudio && pcAudio.track !== audio) stopPcAudio(); }
     else local = { stream, tile: makeTile(null) };
     local.stream = stream;
+    // S-3121: rede de segurança do caminho do navegador: a trilha pode acabar sem o evento 'ended' chegar (janela fechada)
+    clearInterval(local.watch);
+    local.watch = setInterval(() => { if (video.readyState === 'ended') ended(); }, 500);
     local.tile.attach(stream);
     txStart(video); // S-3007: codificador único (quem não sabe receber por ele segue no método antigo)
     for (const e of peers.values()) callPeer(e);
@@ -1437,6 +1442,7 @@
   function stopShare() {
     if (!local) return;
     const l = local;
+    clearInterval(l.watch);
     local = null; // S-2782: no Android, parar a captura avisa o fim (pararTela) e chama stopShare de novo no meio: roda 1 vez só
     l.stream.getTracks().forEach((t) => { meterDrop(t); t.stop(); });
     stopPcAudio();
@@ -3106,6 +3112,14 @@
       navigator.clipboard.writeText(m.text).then(() => toast('Texto copiado.')).catch(() => toast('Não deu para copiar o texto.'));
     } else if (kind === 'del') { if (ev.shiftKey) delMsg(id); else confirmDel(id); }
   }
+  // S-3121: foto do chat em tela cheia escura, no meio e na proporção dela (style.css .dlg-view); fecha no X, tocando fora ou Esc
+  function viewImage(src, alt) {
+    const im = $('viewImg');
+    im.removeAttribute('src'); // a foto anterior não aparece esticada enquanto a nova carrega
+    im.alt = alt; im.src = src;
+    $('viewOpen').href = src;
+    if (!$('viewDlg').open) $('viewDlg').showModal();
+  }
   function mediaEl(md) {
     const src = mediaUrl(md.id); // S-0065: só com a sessão
     const video = String(md.mime).startsWith('video/');
@@ -3129,7 +3143,7 @@
       img.addEventListener('load', () => { if (atBottom()) scrollDown(); });
       b.append(img);
       if (md.mime === 'image/gif') b.append(Object.assign(document.createElement('span'), { className: 'gif-tag', textContent: 'GIF' }));
-      b.addEventListener('click', () => { $('viewImg').src = src; $('viewImg').alt = img.alt; $('viewOpen').href = src; $('viewDlg').showModal(); });
+      b.addEventListener('click', () => viewImage(src, img.alt));
       box.append(b);
     }
     return box;
@@ -3837,6 +3851,7 @@
   }
   // Para conferir no console (e no teste automático): números e codec reais de cada conexão de voz.
   window.BAGRENATION = {
+    mediaEl, // S-3121: teste do visualizador de foto
     voiceStats: async () => (await Promise.all([...peers.values()].map(voiceStats))).filter(Boolean),
     // bytes de vídeo da tela enviados/recebidos por pessoa (teste de ponta a ponta)
     // S-2943: a trilha de som da minha tela (o que vai) e o som das telas que chegam (trilha, elemento, bytes)

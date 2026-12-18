@@ -43,13 +43,14 @@ use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, SetEv
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW};
 
 type R<T> = windows::core::Result<T>;
 fn fail(msg: &str) -> windows::core::Error { windows::core::Error::new(windows::core::HRESULT(0x8000_4005u32 as i32), msg) }
 
 // ---------- estado dividido com a página ----------
 static GEN: AtomicU32 = AtomicU32::new(0); // cada start/stop troca a geração; a captura antiga para sozinha
+static END_WHY: Mutex<String> = Mutex::new(String::new()); // S-3121: por que a captura acabou sozinha (vai junto do "fim" para a página)
 static PULLED: AtomicU64 = AtomicU64::new(0); // última vez que a página puxou (ms)
 static LIVE: AtomicU64 = AtomicU64::new(0); // última vez que puxou COM alguém assistindo (só aí a placa codifica tudo)
 static SNAP: AtomicBool = AtomicBool::new(false); // ninguém assistindo: 1 quadro inteiro só, para a prévia de quem compartilha
@@ -451,10 +452,11 @@ fn borderless() -> String {
 enum Grab { None, Frame, Resized(SizeInt32) }
 
 /// Windows Graphics Capture (tela ou janela; moldura amarela no Windows 10 comum).
-struct Wgc { pool: Direct3D11CaptureFramePool, session: GraphicsCaptureSession, ev: HANDLE, closed: Arc<AtomicBool>, _item: GraphicsCaptureItem, min: (i64, i64) }
+struct Wgc { pool: Direct3D11CaptureFramePool, session: GraphicsCaptureSession, ev: HANDLE, closed: Arc<AtomicBool>, _item: GraphicsCaptureItem, min: (i64, i64), win: Option<(isize, u32)> }
 unsafe fn wgc_open(g: &Gpu, kind: &str, id: i64) -> R<(Wgc, SizeInt32)> {
     let item = item_for(kind, id)?.0;
     let size = item.Size()?;
+    let win = if kind == "window" { Some((id as isize, win_pid(HWND(id as *mut _)))) } else { None };
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&g.rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, POOL, size)?;
     let ev = CreateEventW(None, false, false, None)?;
     let evv = ev.0 as usize;
@@ -471,9 +473,21 @@ unsafe fn wgc_open(g: &Gpu, kind: &str, id: i64) -> R<(Wgc, SizeInt32)> {
     let c2 = closed.clone();
     let _ = item.Closed(&windows::Foundation::TypedEventHandler::new(move |_, _| { c2.store(true, SeqCst); Ok(()) })); // janela fechou
     session.StartCapture()?;
-    Ok((Wgc { pool, session, ev, closed, _item: item, min: (min0, min1) }, size))
+    Ok((Wgc { pool, session, ev, closed, _item: item, min: (min0, min1), win }, size))
 }
+/// S-3121: processo dono da janela (0 = a janela não existe).
+fn win_pid(h: HWND) -> u32 { let mut pid = 0u32; unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); } pid }
 impl Wgc {
+    /// S-3121: a janela compartilhada ainda existe? O evento Closed do Windows nem sempre chega (depende de fila de
+    /// mensagens; jogo que trava some sem avisar), então conferimos a própria janela: sumiu, ou o número dela agora é
+    /// de outro programa = fechou.
+    fn gone(&self) -> Option<&'static str> {
+        if self.closed.load(SeqCst) { return Some("a janela fechou"); }
+        let (h, pid) = self.win?;
+        let hw = HWND(h as *mut _);
+        if !unsafe { IsWindow(Some(hw)) }.as_bool() || (pid != 0 && win_pid(hw) != pid) { return Some("a janela fechou"); }
+        None
+    }
     unsafe fn grab(&mut self, g: &Gpu, src: &ID3D11Texture2D, size: SizeInt32, wait: Duration) -> R<Grab> {
         WaitForSingleObject(self.ev, wait.as_millis() as u32);
         let tc = Instant::now();
@@ -509,7 +523,7 @@ impl Drop for Wgc {
 /// S-3064: Duplicação da Área de Trabalho (só tela inteira; sem moldura em nenhum Windows). O cursor não vem na
 /// imagem: guardamos a tela limpa em `desk` e, a cada quadro ou movimento do mouse, copiamos para a entrada do conversor
 /// e desenhamos o cursor por cima.
-struct Dup { out: IDXGIOutput1, dup: Option<IDXGIOutputDuplication>, desk: ID3D11Texture2D, ox: i32, oy: i32, cur: (i32, i32, isize), hot: (isize, i32, i32), fresh_desk: bool }
+struct Dup { out: IDXGIOutput1, dup: Option<IDXGIOutputDuplication>, desk: ID3D11Texture2D, ox: i32, oy: i32, cur: (i32, i32, isize), hot: (isize, i32, i32), fresh_desk: bool, lost: Option<Instant> }
 unsafe fn output_for(hm: HMONITOR) -> R<(IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPUT_DESC)> {
     let f: IDXGIFactory1 = CreateDXGIFactory1()?;
     let mut i = 0;
@@ -541,7 +555,7 @@ unsafe fn dup_open(id: i64) -> R<(Gpu, Dup, SizeInt32)> {
     let size = SizeInt32 { Width: md.Width as i32, Height: md.Height as i32 };
     let desk = tex(&g, md.Width, md.Height, DXGI_FORMAT_B8G8R8A8_UNORM, 0)?;
     let r = d.DesktopCoordinates;
-    Ok((g, Dup { out, dup: Some(dup), desk, ox: r.left, oy: r.top, cur: (i32::MIN, 0, 0), hot: (0, 0, 0), fresh_desk: false }, size))
+    Ok((g, Dup { out, dup: Some(dup), desk, ox: r.left, oy: r.top, cur: (i32::MIN, 0, 0), hot: (0, 0, 0), fresh_desk: false, lost: None }, size))
 }
 impl Dup {
     unsafe fn grab(&mut self, g: &Gpu, src: &ID3D11Texture2D, size: SizeInt32, wait: Duration) -> R<Grab> {
@@ -551,6 +565,7 @@ impl Dup {
             let md = nd.GetDesc().ModeDesc;
             if let Ok(od) = self.out.GetDesc() { self.ox = od.DesktopCoordinates.left; self.oy = od.DesktopCoordinates.top; }
             self.dup = Some(nd);
+            self.lost = None;
             self.cur = (i32::MIN, 0, 0);
             if md.Width as i32 != size.Width || md.Height as i32 != size.Height {
                 self.desk = tex(g, md.Width, md.Height, DXGI_FORMAT_B8G8R8A8_UNORM, 0)?;
@@ -579,7 +594,7 @@ impl Dup {
                 let _ = dup.ReleaseFrame();
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
-            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => { self.dup = None; return Ok(Grab::None); }
+            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => { self.dup = None; self.lost.get_or_insert_with(Instant::now); return Ok(Grab::None); }
             Err(e) => return Err(e),
         }
         if !self.fresh_desk { return Ok(Grab::None); } // ainda sem a 1ª imagem da tela
@@ -617,7 +632,7 @@ fn run(gen: u32, kind: String, id: i64, ready: std::sync::mpsc::Sender<std::resu
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
         let r = run_inner(gen, &kind, id, &ready);
-        if let Err(e) = r { let _ = ready.send(Err(e.to_string())); }
+        if let Err(e) = r { let _ = ready.send(Err(e.to_string())); let mut w = END_WHY.lock().unwrap_or_else(|e| e.into_inner()); if w.is_empty() { *w = format!("a captura falhou: {}", e.message()); } }
         GEN.compare_exchange(gen, gen + 1, SeqCst, SeqCst).ok();
         MORE.notify_all();
         let _ = MFShutdown();
@@ -654,18 +669,26 @@ unsafe fn run_inner(gen: u32, kind: &str, id: i64, ready: &std::sync::mpsc::Send
     let t0 = Instant::now();
     let (mut have, mut last_enc, mut frames, mut sent, mut drops, mut stat_at, mut stat_f) = (false, Instant::now() - Duration::from_secs(1), 0u64, 0u64, 0u64, Instant::now(), 0u64);
     let mut was_active = false;
-    while GEN.load(SeqCst) == gen && !matches!(&srcx, Src::Wgc(w) if w.closed.load(SeqCst)) {
+    let mut check_at = Instant::now();
+    while GEN.load(SeqCst) == gen {
+        // S-3121: a janela compartilhada fechou ou o programa caiu: acaba (a página para de compartilhar, como no Parar)
+        if check_at.elapsed() >= Duration::from_millis(250) || matches!(&srcx, Src::Wgc(w) if w.closed.load(SeqCst)) {
+            check_at = Instant::now();
+            if let Src::Wgc(w) = &srcx { if let Some(why) = w.gone() { *END_WHY.lock().unwrap_or_else(|e| e.into_inner()) = why.into(); break; } }
+        }
         let interval = Duration::from_micros(1_000_000 / fps as u64);
         let wait = interval.saturating_sub(last_enc.elapsed()).max(Duration::from_millis(1)).min(Duration::from_millis(50));
         // pega a imagem nova (espera no máximo `wait`)
         let got = match &mut srcx {
             Src::Wgc(w) => w.grab(&g, &cv.src, size, wait)?,
             Src::Dup(d) => match d.grab(&g, &cv.src, size, wait) {
-                Ok(x) if d.fresh_desk || t0.elapsed() < Duration::from_secs(4) => x,
+                // S-3121: perdeu a tela (jogo em tela cheia fechou, troca de resolução) e não voltou em 2 s: sem isso a imagem
+                // ficava parada para sempre; segue pela captura de sempre
+                Ok(x) if (d.fresh_desk && d.lost.map_or(true, |t| t.elapsed() < Duration::from_secs(2))) || (!d.fresh_desk && t0.elapsed() < Duration::from_secs(4)) => x,
                 r => {
                     // S-3064: a duplicação falhou no meio ou não deu imagem em 4 s: segue pela captura de sempre (com moldura
                     // no Windows 10), sem derrubar quem assiste
-                    why = match r { Err(e) => format!("duplicação parou: {}", e.message()), Ok(_) => "duplicação sem imagem em 4 s".into() };
+                    why = match r { Err(e) => format!("duplicação parou: {}", e.message()), Ok(_) if d.fresh_desk => "duplicação perdeu a tela por 2 s".into(), Ok(_) => "duplicação sem imagem em 4 s".into() };
                     let (w, ns) = wgc_open(&g, kind, id)?;
                     min = w.min;
                     srcx = Src::Wgc(w);
@@ -732,6 +755,7 @@ unsafe fn run_inner(gen: u32, kind: &str, id: i64, ready: &std::sync::mpsc::Send
 pub async fn nat_start(kind: String, id: i64, h: u32, fps: u32, bps: u32) -> std::result::Result<serde_json::Value, String> {
     WANT_H.store(h, SeqCst); WANT_FPS.store(fps, SeqCst); WANT_BPS.store(bps.max(500_000), SeqCst);
     let gen = GEN.fetch_add(1, SeqCst) + 1;
+    END_WHY.lock().unwrap_or_else(|e| e.into_inner()).clear();
     { let mut p = PIPE.lock().unwrap_or_else(|e| e.into_inner()); p.data.clear(); p.cfg.clear(); p.cfg_sent = false; p.stats.clear(); }
     KEY.store(true, SeqCst);
     MORE.notify_all();
@@ -753,7 +777,7 @@ pub async fn nat_pull(gen: u32, live: bool) -> std::result::Result<tauri::ipc::R
         let end = Instant::now() + Duration::from_millis(250);
         let mut p = PIPE.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if GEN.load(SeqCst) != gen { return Err("fim".to_string()); }
+            if GEN.load(SeqCst) != gen { let w = END_WHY.lock().unwrap_or_else(|e| e.into_inner()).clone(); return Err(if w.is_empty() { "fim".to_string() } else { format!("fim: {w}") }); }
             if !p.data.is_empty() { break; }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() { break; }
